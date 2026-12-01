@@ -23,6 +23,10 @@ jobs:
           cache: npm
           cache-dependency-path: apps/claude-mom/package-lock.json
 
+      - name: 上游协议适配（Node）测试
+        working-directory: crates/claude-local/runtime
+        run: node --test --test-timeout=30000 responses.test.mjs gateway.test.mjs
+
       - uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2

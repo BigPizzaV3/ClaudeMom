@@ -6,6 +6,12 @@ export type CommandStatus = "ok" | "failed" | string;
 export type CommandResult<T> = T & { status: CommandStatus; message: string };
 
 export type UpstreamSource = "manual" | "ccswitch" | "magpie" | "codexpp";
+export type ApiFormat = "anthropic" | "openai_responses";
+
+export const API_FORMAT_LABELS: Record<ApiFormat, string> = {
+  anthropic: "Anthropic Messages",
+  openai_responses: "OpenAI Responses",
+};
 
 /** 一组上游（与 core `claude_mom::UpstreamProfile` 字段一致）。 */
 export type UpstreamProfile = {
@@ -13,6 +19,7 @@ export type UpstreamProfile = {
   name: string;
   baseUrl: string;
   apiKey: string;
+  apiFormat: ApiFormat;
   model: string;
   smallModel: string;
   models: string[];
@@ -262,13 +269,13 @@ export const SOURCE_LABELS: Record<string, string> = {
 };
 
 export const IMPORT_SOURCES: Array<{ id: UpstreamSource; label: string; detail: string }> = [
-  { id: "ccswitch", label: "cc-switch", detail: "导入 cc-switch 里的 Claude 供应商" },
+  { id: "ccswitch", label: "cc-switch", detail: "导入 Claude / Desktop 和 Codex 的 Anthropic、Responses 节点" },
   { id: "magpie", label: "Magpie", detail: "把 Magpie 的本机网关当上游" },
   { id: "codexpp", label: "Codex++", detail: "把 Codex++ 的本机网关当上游" },
 ];
 
 export function emptyProfile(): UpstreamProfile {
-  return { id: "", name: "", baseUrl: "", apiKey: "", model: "", smallModel: "", models: [], contextWindow: null, modelNames: {}, source: "manual", sourceId: "" };
+  return { id: "", name: "", baseUrl: "", apiKey: "", apiFormat: "anthropic", model: "", smallModel: "", models: [], contextWindow: null, modelNames: {}, source: "manual", sourceId: "" };
 }
 
 export function hostOf(url: string): string {
@@ -291,6 +298,8 @@ export function profileProblem(profile: UpstreamProfile): string | null {
   }
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return "Base URL 要以 http:// 或 https:// 开头";
   if (/\/v1\/messages\/?$/.test(parsed.pathname)) return "Base URL 只写到根地址，不要带 /v1/messages";
+  if (/\/responses\/?$/.test(parsed.pathname)) return "Base URL 不要带 /responses，请保留它前面的地址";
+  if ((profile.apiFormat ?? "anthropic") === "anthropic" && /\/v1\/?$/.test(parsed.pathname)) return "Anthropic Base URL 不要带 /v1";
   if (!profile.model.trim()) return "选一个默认模型";
   return null;
 }

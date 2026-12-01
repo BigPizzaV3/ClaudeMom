@@ -117,8 +117,12 @@ pub fn claude_mom_set_active(id: String) -> CommandResult<BookPayload> {
 /// 从其他工具导入：`ccswitch` / `magpie` / `codexpp`。网关类来源（Magpie、Codex++）没有模型时顺手拉一次。
 #[tauri::command]
 pub async fn claude_mom_import(source: String) -> CommandResult<BookPayload> {
+    let mut skipped = 0;
     let imported = match source.as_str() {
-        claude_mom::SOURCE_CC_SWITCH => claude_mom::cc_switch_profiles(&claude_mom::default_cc_switch_db()),
+        claude_mom::SOURCE_CC_SWITCH => claude_mom::cc_switch_import(&claude_mom::default_cc_switch_db()).map(|report| {
+            skipped = report.skipped;
+            report.profiles
+        }),
         claude_mom::SOURCE_MAGPIE => Ok(vec![claude_mom::magpie_profile(
             &claude_mom::default_magpie_dir(),
             std::env::var("MAGPIE_ADDR").ok().as_deref(),
@@ -133,11 +137,11 @@ pub async fn claude_mom_import(source: String) -> CommandResult<BookPayload> {
         Err(error) => return failed(&format!("{error:#}"), load().unwrap_or_default().into()),
     };
     if imported.is_empty() {
-        return failed("没有找到可导入的 Claude 供应商（只导入 Anthropic 格式的）。", load().unwrap_or_default().into());
+        return failed("没有找到可导入的供应商：支持 Anthropic 和使用 API Key 的 OpenAI Responses；OpenAI Chat、Gemini、托管 OAuth 或配置不完整的条目会跳过。", load().unwrap_or_default().into());
     }
     let mut unreachable = Vec::new();
     for profile in imported.iter_mut().filter(|profile| profile.models.is_empty()) {
-        match claude_mom::fetch_models(&profile.base_url, &profile.api_key).await {
+        match claude_mom::fetch_models(&profile.base_url, &profile.api_key, profile.api_format).await {
             Ok(models) => {
                 profile.models = models.iter().map(|model| model.id.clone()).collect();
                 profile.model_names = models
@@ -162,6 +166,9 @@ pub async fn claude_mom_import(source: String) -> CommandResult<BookPayload> {
         result,
         |(added, updated)| {
             let mut message = format!("已导入：新增 {added} 组，更新 {updated} 组。");
+            if skipped > 0 {
+                message.push_str(&format!("已跳过 {skipped} 组：协议不支持、托管 OAuth 或缺少必需配置。"));
+            }
             if !unreachable.is_empty() {
                 message.push_str(&format!("{} 暂时连不上，模型列表稍后再拉。", unreachable.join("、")));
             }
@@ -172,8 +179,8 @@ pub async fn claude_mom_import(source: String) -> CommandResult<BookPayload> {
 }
 
 #[tauri::command]
-pub async fn claude_mom_fetch_models(base_url: String, api_key: String) -> CommandResult<ModelsPayload> {
-    match claude_mom::fetch_models(&base_url, &api_key).await {
+pub async fn claude_mom_fetch_models(base_url: String, api_key: String, api_format: Option<claude_mom::ApiFormat>) -> CommandResult<ModelsPayload> {
+    match claude_mom::fetch_models(&base_url, &api_key, api_format.unwrap_or_default()).await {
         Ok(models) => ok(&format!("拉到 {} 个模型。", models.len()), ModelsPayload { models }),
         Err(error) => failed(&format!("{error:#}"), ModelsPayload::default()),
     }

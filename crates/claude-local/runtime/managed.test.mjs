@@ -178,7 +178,7 @@ before(async () => {
     "audio/tone.mp3": Buffer.from([0x49, 0x44, 0x33]),
   });
   fs.mkdirSync(path.join(root, "runtime", "scripts"), { recursive: true });
-  for (const file of ["proxy.mjs", "conversation-service.mjs", "rpc.mjs", "runtime.mjs", "official-assets.mjs", "extensions.mjs", "page-api.mjs", "ext-backend.mjs", "ext-backend-runner.mjs", "plugins.mjs", "connectors.mjs", "projects.mjs", "scripts/patch-dictation-start.mjs"]) {
+  for (const file of ["proxy.mjs", "conversation-service.mjs", "rpc.mjs", "runtime.mjs", "gateway.mjs", "responses.mjs", "official-assets.mjs", "extensions.mjs", "page-api.mjs", "ext-backend.mjs", "ext-backend-runner.mjs", "plugins.mjs", "connectors.mjs", "projects.mjs", "scripts/patch-dictation-start.mjs"]) {
     fs.copyFileSync(path.join(here, file), path.join(root, "runtime", file));
   }
   fs.copyFileSync(
@@ -248,7 +248,7 @@ test("managed readiness reports an assigned port and health polling is not clien
   assert.equal(first.json.lastClientAt, null);
   assert.equal(second.json.lastClientAt, null);
   assert.equal(Object.hasOwn(first.json, "token"), false);
-  assert.equal(fs.statSync(path.join(root, "ready.json")).mode & 0o777, 0o600);
+  if (process.platform !== "win32") assert.equal(fs.statSync(path.join(root, "ready.json")).mode & 0o777, 0o600);
   await request(service, "/api/bootstrap", { host: "claude.ai" });
   const active = await request(service, "/__codex_claude_local/health");
   assert.equal(typeof active.json.lastClientAt, "string");
@@ -1107,7 +1107,7 @@ test("RPC sends preserve model choice, switching, complete history and restart s
   const saved = JSON.parse(fs.readFileSync(path.join(root, "state.json"), "utf8"));
   assert.equal(saved.conversations[0].turns[0].model, modelIds[1]);
   assert.equal(saved.conversations[0].model, modelIds[2]);
-  assert.equal(fs.statSync(path.join(root, "state.json")).mode & 0o777, 0o600);
+  if (process.platform !== "win32") assert.equal(fs.statSync(path.join(root, "state.json")).mode & 0o777, 0o600);
   service = await start();
   await rpc("SendAndSettle", send(conv, "third test"));
   assert.equal(received.at(-1).body.model, modelIds[2]);
@@ -1203,6 +1203,51 @@ test("REST completions show the upstream's error in the reply and end the stream
   assert.deepEqual(detail.json.chat_messages.map((m) => [m.sender, m.text]), [["human", "case:crlf"], ["assistant", "换行 ok"]]);
   assert.equal(detail.json.current_leaf_message_uuid, detail.json.chat_messages[1].uuid);
   assert.equal(service.output().includes("invalid x-api-key"), false, "受管模式不把上游错误细节写进日志");
+});
+
+test("Responses upstream serves Code, REST Chat and title requests through the managed proxy", async () => {
+  const seen = [];
+  const responses = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const body = JSON.parse(Buffer.concat(chunks));
+    seen.push({ path: req.url, body, auth: req.headers.authorization, anthropicKey: req.headers["x-api-key"] });
+    const output = { id: "resp_fixture", status: "completed", model: "gpt-fixture", output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "Responses fixture OK" }] }], usage: { input_tokens: 3, output_tokens: 4 } };
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify(output));
+  });
+  responses.listen(0, "127.0.0.1");
+  await once(responses, "listening");
+  let instance;
+  try {
+    instance = await start({
+      CLAUDE_LOCAL_GATEWAY_URL: `http://127.0.0.1:${responses.address().port}/v1`,
+      CLAUDE_LOCAL_GATEWAY_API_FORMAT: "openai_responses",
+      CLAUDE_LOCAL_GATEWAY_MODEL: "gpt-fixture",
+      CLAUDE_LOCAL_GATEWAY_MODELS: '["gpt-fixture"]',
+    });
+    const code = await request(instance, "/v1/messages", { body: { model: "claude-opus-4-8", max_tokens: 64, messages: [{ role: "user", content: "code fixture" }] } });
+    assert.equal(code.status, 200);
+    assert.equal(code.json.content[0].text, "Responses fixture OK");
+    const chat = await request(instance, `/api/organizations/local/chat_conversations/${crypto.randomUUID()}/completion`, { host: "claude.ai", body: { prompt: "chat fixture" } });
+    assert.equal(chat.status, 200);
+    assert.match(chat.bytes.toString(), /Responses fixture OK/);
+    assert.equal(sseEvents(chat.bytes).at(-1).event, "message_stop");
+    const title = await request(instance, `/api/organizations/local/chat_conversations/${crypto.randomUUID()}/title`, { host: "claude.ai", body: { message_content: "title fixture" } });
+    assert.equal(title.json.title, "Responses fixture OK");
+    assert.ok(seen.length >= 3);
+    for (const call of seen) {
+      assert.equal(call.path, "/v1/responses");
+      assert.equal(call.body.model, "gpt-fixture");
+      assert.equal(call.body.store, false);
+      assert.equal(call.auth, "Bearer test-local-gateway-token");
+      assert.equal(call.anthropicKey, undefined);
+    }
+  } finally {
+    await stop(instance);
+    responses.closeAllConnections();
+    await new Promise((resolve) => responses.close(resolve));
+  }
 });
 
 test("REST chats reopen with the last selected model and use it for the next reply", async () => {

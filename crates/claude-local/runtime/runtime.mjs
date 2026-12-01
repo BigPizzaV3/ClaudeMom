@@ -44,6 +44,10 @@ export function runtimeConfig(env = process.env) {
   const model = env.CLAUDE_LOCAL_GATEWAY_MODEL || "claude-sonnet-4-6";
   const smallModel = env.CLAUDE_LOCAL_GATEWAY_SMALL_MODEL || model;
   const key = env.CLAUDE_LOCAL_GATEWAY_KEY || "magpie";
+  const apiFormat = env.CLAUDE_LOCAL_GATEWAY_API_FORMAT || "anthropic";
+  if (!["anthropic", "openai_responses"].includes(apiFormat)) {
+    throw new Error("Unsupported Claude upstream API format");
+  }
   if (!isText(model, 512) || !model || !isText(smallModel, 512) || !smallModel ||
     !isText(key, 8192) || /[\r\n]/.test(key)) {
     throw new Error("Invalid Claude local gateway configuration");
@@ -103,7 +107,7 @@ export function runtimeConfig(env = process.env) {
     return resolved;
   })();
   return {
-    managed, gateway, model, smallModel, key,
+    managed, gateway, model, smallModel, key, apiFormat,
     models: [...new Set([model, smallModel, ...models])],
     modelWindows,
     modelNames,
