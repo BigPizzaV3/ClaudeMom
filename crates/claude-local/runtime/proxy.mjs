@@ -29,6 +29,7 @@ import { ConnectorError, connectorRecord, createConnectorService } from "./conne
 import { createConversationService } from "./conversation-service.mjs";
 import { isPatchedStartupAsset, startupAssets } from "./scripts/patch-dictation-start.mjs";
 import { createGatewayStreamParser, createStateStore, gatewayBody, gatewayHttpError, gatewayModel, gatewayTarget, isPrivateFile, mergePoolModels, modelList, modelSelectors, isLocalNetworkHost, modelWindow, opencodeSessionHeaders, planProfile, requestSessionId, runtimeConfig } from "./runtime.mjs";
+import { responsesRequest } from "./gateway.mjs";
 import { createOfficialAssets, loadCoworkSystemPrompt } from "./official-assets.mjs";
 import { EXTENSION_PREFIX, PAGE_PACKAGE_PREFIX, PAGE_RUNTIME_PATH, createExtensions, createPagePlan } from "./extensions.mjs";
 import { createBackendHost, defaultRunnerPath } from "./ext-backend.mjs";
@@ -1951,6 +1952,7 @@ function forwardGateway(req, res, requestPath, raw) {
     path: target.pathname + target.search, method: req.method, headers, timeout: 300000,
   }, (response) => {
     res.writeHead(response.statusCode, response.headers);
+    response.on("error", () => res.destroy());
     response.pipe(res);
   });
   up.on("timeout", () => up.destroy(new Error("gateway timeout")));
@@ -1959,6 +1961,7 @@ function forwardGateway(req, res, requestPath, raw) {
     json(res, { type: "error", error: { type: "api_error", message: "Local gateway unavailable" } }, 502);
   });
   req.once("aborted", () => up.destroy());
+  res.once("close", () => { if (!res.writableEnded) up.destroy(); });
   up.end(body);
 }
 
@@ -2096,6 +2099,13 @@ const gatewayTunnelAgent = UPSTREAM_PROXY ? new UpstreamTunnelAgent({ keepAlive:
  * 只开系统代理（没开 TUN）时直连会被上游按地区拒绝。其余情况和以前一样直连。
  */
 function gatewayRequest(target, options, callback) {
+  if (runtime.apiFormat === "openai_responses" && options.method === "POST" && /\/v1\/messages$/.test(target.pathname)) {
+    return responsesRequest(runtime, options, callback, rawGatewayRequest);
+  }
+  return rawGatewayRequest(target, options, callback);
+}
+
+function rawGatewayRequest(target, options, callback) {
   if (!UPSTREAM_PROXY || isLocalNetworkHost(target.hostname)) {
     return (target.protocol === "https:" ? https : http).request(options, callback);
   }

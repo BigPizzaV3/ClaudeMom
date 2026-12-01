@@ -15,6 +15,7 @@ Claude 安装包。代理、证书、缓存和会话数据由 Codex++ 放在独�
 | 环境变量 | 用途 |
 | --- | --- |
 | `CLAUDE_LOCAL_GATEWAY_URL` / `_KEY` / `_MODEL` | Codex++ 网关根地址、本地凭据和默认模型，受管模式必填 |
+| `CLAUDE_LOCAL_GATEWAY_API_FORMAT` | 上游协议：`anthropic`（默认）或 `openai_responses`；后者由本地服务转换为 Responses 请求并转换回复 |
 | `CLAUDE_LOCAL_GATEWAY_MODELS` | JSON 字符串数组，列出可选的供应商/模型 ID |
 | `CLAUDE_LOCAL_GATEWAY_SMALL_MODEL` | 轻量任务模型，未配置时使用默认模型 |
 | `CLAUDE_LOCAL_GATEWAY_MODEL_WINDOWS` | JSON 对象，逐模型的上下文窗口（`{"provider/model": 1100000}`）；键也接受裸模型名 |
@@ -43,6 +44,20 @@ Claude 安装包。代理、证书、缓存和会话数据由 Codex++ 放在独�
 未知的原生默认模型使用配置的默认模型，固定 Haiku 轻量模型使用轻量任务配置。
 代理重启后恢复会话和通知偏好，中断的回复标记为结束，不自动重发。
 受管进程收到标准输入 EOF 或 `SIGTERM` 时保存状态并关闭监听。
+
+### OpenAI Responses 上游
+
+宿主可设置 `CLAUDE_LOCAL_GATEWAY_API_FORMAT=openai_responses`，并提供上游 Base URL、API Key 和实际模型 ID。`https://api.example.com` 与 `https://api.example.com/v1` 均会请求 `https://api.example.com/v1/responses`。默认 `anthropic` 模式仍按 `ANTHROPIC_BASE_URL` 语义请求 `<根地址>/v1/messages`，根地址不带 `/v1`。
+
+`responses.mjs` 转换 Anthropic 文本、图片、PDF、函数调用及工具结果，处理 JSON / SSE 回复；`gateway.mjs` 统一接入聊天、Code 和标题生成的请求路径。Responses 请求使用 `store:false`。上游错误和未正常结束的流会返回错误，不作为成功回复处理。
+
+Responses 适配不支持 Anthropic 托管工具、`tool_reference` 内容块和非空 `stop_sequences`；这些输入会在发送前报错。OpenAI Chat Completions 和 Gemini 协议尚未实现。
+
+这两组测试仅使用本机 HTTP fixture，不需要 Claude、API Key 或测试证书，可在 macOS / Windows 上运行（在本目录执行）：
+
+```bash
+node --test responses.test.mjs gateway.test.mjs
+```
 
 受管契约测试：
 
