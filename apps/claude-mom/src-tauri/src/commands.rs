@@ -237,6 +237,15 @@ pub async fn claude_local_action(action: String) -> CommandResult<Value> {
     }
 }
 
+#[tauri::command]
+pub async fn claude_local_remote_info() -> CommandResult<Value> {
+    match tauri::async_runtime::spawn_blocking(claude_local::remote_info).await {
+        Ok(Ok(info)) => ok("", info),
+        Ok(Err(error)) => failed(&format!("{error:#}"), json!({ "enabled": false, "running": false })),
+        Err(error) => failed(&format!("读取手机遥控状态失败：{error}"), json!({ "enabled": false, "running": false })),
+    }
+}
+
 // ── 页面扩展 ─────────────────────────────────────────────────────────────
 
 #[derive(Debug, Serialize)]

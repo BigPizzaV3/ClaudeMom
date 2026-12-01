@@ -329,3 +329,7 @@ button.cm-update-chip:hover { background: var(--cm-accent); color: #fff; }
   border: 1px solid var(--cm-line-strong); border-radius: var(--cm-radius); background: var(--cm-panel); color: inherit;
 }
 .cm-field textarea:focus { outline: none; border-color: var(--cm-accent); box-shadow: 0 0 0 3px var(--cm-accent-soft); }
+.cm-remote-box { display: flex; gap: 14px; align-items: flex-start; padding-top: 8px; flex-wrap: wrap; }
+.cm-remote-qr { width: 132px; height: 132px; flex: 0 0 auto; border-radius: 10px; border: 1px solid var(--cm-line); background: #fff; }
+.cm-remote-meta { flex: 1 1 220px; min-width: 0; display: flex; flex-direction: column; gap: 8px; }
+.cm-remote-link { display: block; font-size: 12px; padding: 6px 8px; border-radius: 8px; border: 1px solid var(--cm-line); background: var(--cm-bg); word-break: break-all; user-select: all; }

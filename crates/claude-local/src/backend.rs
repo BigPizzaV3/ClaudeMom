@@ -19,6 +19,7 @@ use crate::host::{Upstream, host};
 use crate::settings::ClaudeLocalSettings;
 
 const HEALTH_PATH: &str = "/__codex_claude_local/health";
+const REMOTE_INFO_PATH: &str = "/__codex_claude_local/remote";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const START_TIMEOUT: Duration = Duration::from_secs(12);
 const DICTATION_PREPARE_TIMEOUT: Duration = Duration::from_secs(90);
@@ -124,6 +125,10 @@ const ASSETS: &[(&str, &[u8])] = &[
         include_bytes!("../runtime/artifacts.mjs"),
     ),
     (
+        "remote-bridge.mjs",
+        include_bytes!("../runtime/remote-bridge.mjs"),
+    ),
+    (
         "demo/index.html",
         include_bytes!("../runtime/demo/index.html"),
     ),
@@ -192,6 +197,7 @@ struct BackendRuntime {
     port: u16,
     instance_id: String,
     config_hash: String,
+    gateway_token: String,
 }
 
 fn runtime_slot() -> &'static Mutex<Option<BackendRuntime>> {
@@ -1763,6 +1769,47 @@ fn read_health(port: u16) -> Result<Value> {
     Ok(serde_json::from_slice(&bytes[header_end + 4..])?)
 }
 
+/// 读取当前运行中本地服务的手机遥控配对信息（端口、一次性配对链接、在线环境与会话列表）。
+pub fn remote_info() -> Result<Value> {
+    let info = {
+        let mut slot = runtime_slot()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let Some(runtime) = slot.as_mut() else {
+            return Ok(json!({ "enabled": false, "running": false }));
+        };
+        if runtime.child.try_wait().ok().flatten().is_some() {
+            slot.take();
+            return Ok(json!({ "enabled": false, "running": false }));
+        }
+        (runtime.port, runtime.gateway_token.clone())
+    };
+    let (port, token) = info;
+    let address = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut stream = TcpStream::connect_timeout(&address, Duration::from_millis(500))?;
+    stream.set_read_timeout(Some(Duration::from_millis(1200)))?;
+    stream.set_write_timeout(Some(Duration::from_millis(700)))?;
+    write!(
+        stream,
+        "GET {REMOTE_INFO_PATH} HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+    )?;
+    let mut bytes = Vec::new();
+    stream.take(64 * 1024).read_to_end(&mut bytes)?;
+    let header_end = bytes
+        .windows(4)
+        .position(|part| part == b"\r\n\r\n")
+        .context("手机遥控状态响应不完整")?;
+    ensure!(
+        bytes.starts_with(b"HTTP/1.1 200 ") || bytes.starts_with(b"HTTP/1.0 200 "),
+        "手机遥控状态异常"
+    );
+    let mut value: Value = serde_json::from_slice(&bytes[header_end + 4..])?;
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert("running".into(), Value::Bool(true));
+    }
+    Ok(value)
+}
+
 fn runtime_status() -> Option<(u16, String, String, Value)> {
     let mut slot = runtime_slot()
         .lock()
@@ -2078,7 +2125,13 @@ fn start_backend(
         .env("CLAUDE_LOCAL_HIDE_UNROUTED_MODELS", flag(config.hide_unrouted_models))
         .env("CLAUDE_LOCAL_DISPLAY_NAME", config.effective_display_name())
         .env("CLAUDE_LOCAL_EMAIL", config.effective_email())
-        .env("CLAUDE_LOCAL_PLAN", config.normalized_plan());
+        .env("CLAUDE_LOCAL_PLAN", config.normalized_plan())
+        .env("CLAUDE_LOCAL_REMOTE_CONTROL", flag(config.remote_control))
+        .env(
+            "CLAUDE_LOCAL_REMOTE_HOST",
+            if config.remote_control_lan { "0.0.0.0" } else { "127.0.0.1" },
+        )
+        .env("CLAUDE_LOCAL_REMOTE_PORT", config.remote_control_port.to_string());
     if let Some(dir) = recorded_data_dir() {
         command.env("CLAUDE_LOCAL_RECORDED_DIR", dir);
     }
@@ -2103,6 +2156,7 @@ fn start_backend(
                 port,
                 instance_id: instance,
                 config_hash: config_hash(config),
+                gateway_token: upstream.token.clone(),
             });
             Ok(port)
         }
