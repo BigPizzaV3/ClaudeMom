@@ -15,7 +15,7 @@ import { fileURLToPath } from "node:url";
 import { after, before, test } from "node:test";
 import { decode, get, asMsg, asStr, ld, vi } from "./rpc.mjs";
 import { createOfficialAssets, loadCoworkSystemPrompt } from "./official-assets.mjs";
-import { createGatewayStreamParser, createStateStore, dropUnroutedModels, gatewayBody, gatewayHttpError, isLocalNetworkHost, isPrivateFile, gatewayModel, gatewayTarget, mergePoolModels, modelLabel, modelSelectors, modelWindow, opencodeSessionHeaders, planProfile, requestSessionId, runtimeConfig } from "./runtime.mjs";
+import { createGatewayStreamParser, createStateStore, dropUnroutedModels, gatewayBetaHeader, gatewayBody, gatewayHttpError, isLocalNetworkHost, isPrivateFile, gatewayModel, gatewayTarget, localSessionKey, mergePoolModels, modelLabel, modelSelectors, modelWindow, opencodeSessionHeaders, planProfile, requestSessionId, runtimeConfig } from "./runtime.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const modelIds = ["alpha/claude-opus-4-6", "beta/gpt-6", "gamma/grok-4", "alpha/shared", "beta/shared"];
@@ -114,6 +114,8 @@ async function start(extra = {}, runtimeDir = path.join(root, "runtime")) {
       CLAUDE_LOCAL_READY_FILE: ready,
       CLAUDE_LOCAL_INSTANCE_ID: instanceId,
       CLAUDE_LOCAL_STATE_FILE: path.join(root, "state.json"),
+      CLAUDE_LOCAL_ARTIFACT_ROOT: path.join(root, "artifacts"),
+      CLAUDE_LOCAL_FRAME_ROOT: path.join(root, "frame-runtime"),
       CLAUDE_LOCAL_CACHE_DIR: path.join(root, "cache"),
       CLAUDE_LOCAL_WEB_I18N_DIR: path.join(root, "catalogs"),
       CLAUDE_LOCAL_GATEWAY_URL: `http://127.0.0.1:${gatewayPort}/gw/desktop`,
@@ -171,6 +173,7 @@ before(async () => {
   root = fs.mkdtempSync(path.join(os.tmpdir(), "claude-managed-"));
   writeAsar(path.join(root, "desktop-resources"), {
     "index.html": '<!doctype html><html data-build-id="fixture-build"><head><meta charset="UTF-8"><link rel="preload" href="/assets/v1/main.js"><script>window.fixtureAppStarted = true;</script><script type="module" src="/assets/v1/main.js"></script></head><body><div id="root"></div></body></html>',
+    "frame-shell.html": '<!doctype html><html><head><meta charset="UTF-8"></head><body><div id="frame-slot"></div></body></html>',
     "assets/v1/main.js": "export const localOfficialAsset = true;",
     "i18n/en-US.json": JSON.stringify({ greeting: "Hello" }),
     "i18n/dynamic/en-US.json": JSON.stringify({ dynamic: "Hello" }),
@@ -178,7 +181,7 @@ before(async () => {
     "audio/tone.mp3": Buffer.from([0x49, 0x44, 0x33]),
   });
   fs.mkdirSync(path.join(root, "runtime", "scripts"), { recursive: true });
-  for (const file of ["proxy.mjs", "conversation-service.mjs", "rpc.mjs", "runtime.mjs", "gateway.mjs", "responses.mjs", "official-assets.mjs", "extensions.mjs", "page-api.mjs", "ext-backend.mjs", "ext-backend-runner.mjs", "plugins.mjs", "connectors.mjs", "projects.mjs", "scripts/patch-dictation-start.mjs"]) {
+  for (const file of ["proxy.mjs", "conversation-service.mjs", "rpc.mjs", "runtime.mjs", "gateway.mjs", "responses.mjs", "official-assets.mjs", "extensions.mjs", "page-api.mjs", "ext-backend.mjs", "ext-backend-runner.mjs", "plugins.mjs", "connectors.mjs", "projects.mjs", "artifacts.mjs", "scripts/patch-dictation-start.mjs"]) {
     fs.copyFileSync(path.join(here, file), path.join(root, "runtime", file));
   }
   fs.copyFileSync(
@@ -795,7 +798,11 @@ test("clean managed runtime uses synthetic bootstrap and configured catalogs wit
     assert.equal(result.json.account.email_address, "local@claude.local");
     assert.equal(result.json.locale, "zh-Hans");
     assert.deepEqual(result.json.gated_imports, {});
-    assert.deepEqual(result.json.current_user_access.features, []);
+    assert.deepEqual(result.json.current_user_access.features, [
+      { feature: "cobalt_plinth", status: "available" },
+      { feature: "wiggle", status: "available" },
+      { feature: "mcp_artifacts", status: "available" },
+    ]);
     assert.equal(result.json.activeOrganization.uuid, result.json.resolved_org_uuid);
     assert.equal(result.json.activeOrganization.uuid, result.json.account.organization_uuid);
     assert.equal(result.json.account.memberships[0].organization.uuid, result.json.activeOrganization.uuid);
@@ -934,19 +941,90 @@ test("selected model falls back to the gateway default window instead of 200k", 
 test("gateway forwarding preserves the configured root, authentication and selected provider/model", async () => {
   for (const host of [undefined, "api.anthropic.com"]) {
     const result = await request(service, "/v1/messages?choice=1", {
-      host, body: { model: modelIds[2], messages: [{ role: "user", content: "test prompt" }], diagnostics: {}, metadata: { diagnostics: {}, user_id: "preserved" } },
+      host,
+      extraHeaders: { "anthropic-beta": "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14" },
+      body: { model: modelIds[2], messages: [{ role: "user", content: "test prompt" }], diagnostics: {}, metadata: { diagnostics: {}, user_id: "preserved" } },
     });
     assert.equal(result.status, 200);
     const call = received.at(-1);
     assert.equal(call.path, "/gw/desktop/v1/messages?choice=1");
     assert.equal(call.headers.authorization, "Bearer test-local-gateway-token");
     assert.equal(call.headers["x-api-key"], "test-local-gateway-token");
+    assert.equal(call.headers["anthropic-beta"], "claude-code-20250219,interleaved-thinking-2025-05-14");
     assert.equal(call.body.model, modelIds[2]);
     assert.equal(call.body.diagnostics, undefined);
     assert.deepEqual(call.body.metadata, { user_id: "preserved" });
   }
   const result = await request(service, "/v1/models");
   assert.deepEqual(result.json.data.map((entry) => entry.id), modelIds);
+});
+
+test("Code OAuth beta header is stripped for API keys and local sessionKey encodes the local account UUID (#45)", async () => {
+  assert.equal(gatewayBetaHeader("oauth-2025-04-20", "sk-ant-api03-test"), undefined);
+  assert.equal(
+    gatewayBetaHeader("claude-code-20250219, oauth-2025-04-20, effort-2025-11-24", "sk-relay-key"),
+    "claude-code-20250219,effort-2025-11-24",
+  );
+  assert.equal(
+    gatewayBetaHeader("claude-code-20250219,oauth-2025-04-20", "sk-ant-oat01-real-oauth"),
+    "claude-code-20250219,oauth-2025-04-20",
+  );
+
+  // 验证 Desktop 6.x 的 Qk(sessionKey) 算法能从 sk-ant-sid02- 前缀准确还原 ACCOUNT.uuid
+  const accountUuid = "c46bd1eb-fbbf-4e5a-9bb3-5ebe8521eb54";
+  const sid = localSessionKey(accountUuid);
+  assert.ok(sid.startsWith("sk-ant-sid02-"));
+  const decodedHex = Buffer.from(sid.slice(13, 35), "base64url").toString("hex");
+  const decodedUuid = `${decodedHex.slice(0, 8)}-${decodedHex.slice(8, 12)}-${decodedHex.slice(12, 16)}-${decodedHex.slice(16, 20)}-${decodedHex.slice(20)}`;
+  assert.equal(decodedUuid, accountUuid);
+
+  const bootstrap = await request(service, "/api/bootstrap", { host: "claude.ai" });
+  const cookies = bootstrap.headers["set-cookie"] ?? [];
+  const sessionCookie = cookies.find((cookie) => cookie.startsWith("sessionKey="));
+  const orgCookie = cookies.find((cookie) => cookie.startsWith("lastActiveOrg="));
+  assert.ok(sessionCookie?.includes(`sessionKey=${sid};`), `expected encoded sessionKey, got ${sessionCookie}`);
+  assert.ok(sessionCookie?.includes("Max-Age=34560000") && sessionCookie?.includes("HttpOnly") && sessionCookie?.includes("Secure"));
+  assert.ok(orgCookie?.includes("Max-Age=34560000"));
+
+  // api.anthropic.com OAuth 换票链与 CLI bootstrap 均在本地完成，不泄露假令牌到真官方
+  const scope = "user:inference user:profile user:sessions:claude_code";
+  const auth = await request(service, "/v1/oauth/e0e877d3-8475-44a1-a501-4fc431b085ab/authorize", {
+    host: "api.anthropic.com",
+    method: "POST",
+    body: { redirect_uri: "https://console.anthropic.com/oauth/code/callback", scope, state: "st1" },
+  });
+  assert.equal(auth.status, 200);
+  assert.ok(auth.json.code);
+
+  const exchanged = await request(service, "/v1/oauth/token", {
+    host: "api.anthropic.com",
+    method: "POST",
+    body: { grant_type: "authorization_code", code: auth.json.code },
+  });
+  assert.equal(exchanged.status, 200);
+  assert.equal(exchanged.json.scope, scope);
+  assert.ok(exchanged.json.access_token.startsWith("local-access-"));
+
+  const oauthProfile = await request(service, "/api/oauth/profile", { host: "api.anthropic.com" });
+  assert.equal(oauthProfile.status, 200);
+  assert.equal(oauthProfile.json.account.uuid, accountUuid);
+  assert.equal(oauthProfile.json.organization.organization_type, "claude_max");
+  assert.equal(oauthProfile.json.organization.rate_limit_tier, "default_claude_max_20x");
+
+  const oauthAccount = await request(service, "/api/oauth/account", { host: "api.anthropic.com" });
+  assert.equal(oauthAccount.status, 200);
+  assert.equal(oauthAccount.json.account.uuid, accountUuid);
+
+  const revoke = await request(service, "/v1/oauth/token/revoke", {
+    host: "api.anthropic.com",
+    method: "POST",
+    body: { token: exchanged.json.access_token },
+  });
+  assert.equal(revoke.status, 200);
+
+  const cliBootstrap = await request(service, "/api/claude_cli/bootstrap", { host: "api.anthropic.com" });
+  assert.equal(cliBootstrap.status, 200);
+  assert.equal(cliBootstrap.json.enabled, true);
 });
 
 test("remote HTTPS gateway requests route through the configured upstream proxy", async () => {
@@ -2030,4 +2108,133 @@ test("model selectors use friendly names and fall back to ids", () => {
   const raw = models.find((model) => model.id === "other/raw-model");
   assert.equal(raw.name, "other/raw-model");
   assert.equal(raw.description, "");
+});
+
+test("Code Projects (/v1/code/channels) share projects.mjs storage, filter sessions, and clean blobs/conversations on DELETE", async () => {
+  // 空名称必须 400
+  const invalid = await request(service, "/v1/code/channels", {
+    host: "claude.ai",
+    body: { name: "   " },
+  });
+  assert.equal(invalid.status, 400);
+
+  // 通过 /v1/code/channels 创建项目，同时在 /api/organizations/:org/projects/:id 可见
+  const created = await request(service, "/v1/code/channels", {
+    host: "claude.ai",
+    body: { name: "Code Space", topic: "Workspace notes", icon: "Folder", color: "blue" },
+  });
+  assert.equal(created.status, 201);
+  const channelId = created.json.channel.id;
+  assert.equal(created.json.channel.name, "Code Space");
+  assert.equal(created.json.channel.icon, "Folder");
+  assert.equal(created.json.channel.color, "blue");
+
+  const projectView = await request(service, `/api/organizations/local/projects/${channelId}`, { host: "claude.ai" });
+  assert.equal(projectView.status, 200);
+  assert.equal(projectView.json.name, "Code Space");
+  assert.equal(projectView.json.description, "Workspace notes");
+
+  // 挂一份知识文档和一条会话（经 chat_project_id），并在 /v1/code/sessions?chat_project_id= 下可见
+  const docRes = await request(service, `/api/organizations/local/projects/${channelId}/docs`, {
+    host: "claude.ai",
+    body: { file_name: "spec.md", content: "Project spec body" },
+  });
+  assert.equal(docRes.status, 201);
+  const blobDir = path.join(root, "project-files");
+  assert.ok(fs.readdirSync(blobDir).length >= 1);
+
+  const convRes = await request(service, "/api/organizations/local/chat_conversations", {
+    host: "claude.ai",
+    body: { name: "Channel Task", chat_project_id: channelId },
+  });
+  assert.equal(convRes.status, 201);
+  assert.equal(convRes.json.project_uuid, channelId);
+  assert.equal(convRes.json.chat_project_id, channelId);
+
+  const sessions = await request(service, `/v1/code/sessions?chat_project_id=${channelId}`, { host: "claude.ai" });
+  assert.equal(sessions.status, 200);
+  assert.equal(sessions.json.sessions.length, 1);
+  assert.equal(sessions.json.sessions[0].id, convRes.json.uuid);
+
+  // 归档 / 取消归档
+  const archived = await request(service, `/v1/code/channels/${channelId}/archive`, { host: "claude.ai", body: {} });
+  assert.equal(archived.status, 200);
+  assert.equal(archived.json.channel.archived, true);
+  const unarchived = await request(service, `/v1/code/channels/${channelId}/unarchive`, { host: "claude.ai", body: {} });
+  assert.equal(unarchived.status, 200);
+  assert.equal(unarchived.json.channel.archived, false);
+
+  // 删除 channel 必须走 deleteProject，清理知识库 blob 与关联会话
+  const deleted = await request(service, `/v1/code/channels/${channelId}`, { host: "claude.ai", method: "DELETE" });
+  assert.equal(deleted.status, 204);
+
+  const afterSessions = await request(service, `/v1/code/sessions?chat_project_id=${channelId}`, { host: "claude.ai" });
+  assert.equal(afterSessions.json.sessions.length, 0);
+  assert.equal(
+    (await request(service, `/api/organizations/local/projects/${channelId}`, { host: "claude.ai" })).status,
+    404,
+  );
+  assert.equal(fs.readdirSync(blobDir).length, 0);
+});
+
+test("Artifacts proxy enforces MCP origin/subdomain auth, raw preview isolation, and serves viewer shell", async () => {
+  // 内容子域调 MCP -> 404
+  const fromContentHost = await request(service, "/api/artifacts/mcp", {
+    host: "demo.claudeusercontent.com",
+    body: { jsonrpc: "2.0", id: 1, method: "tools/list" },
+  });
+  assert.equal(fromContentHost.status, 404);
+
+  // 外部浏览器 Origin 调 MCP -> 403
+  const fromForeignOrigin = await request(service, "/api/artifacts/mcp", {
+    host: "claude.ai",
+    extraHeaders: { origin: "https://evil.example" },
+    body: { jsonrpc: "2.0", id: 1, method: "tools/list" },
+  });
+  assert.equal(fromForeignOrigin.status, 403);
+
+  // 主站同源调 MCP -> 200 创建 + 发布作品
+  const created = await request(service, "/api/artifacts/mcp", {
+    host: "claude.ai",
+    extraHeaders: { origin: "https://claude.ai" },
+    body: {
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: { name: "create_from_type", arguments: { type_slug: "design", title: "Local Card" } },
+    },
+  });
+  assert.equal(created.status, 200);
+  const { slug } = JSON.parse(created.json.result.content[0].text);
+
+  await request(service, "/api/artifacts/mcp", {
+    host: "claude.ai",
+    body: {
+      jsonrpc: "2.0",
+      id: 3,
+      method: "tools/call",
+      params: {
+        name: "publish_version",
+        arguments: { slug, files: [{ path: "project/index.html", content: "<!doctype html><h1>Card</h1>" }] },
+      },
+    },
+  });
+
+  // user_artifacts & count 反映本地作品
+  const count = await request(service, "/api/organizations/local/user_artifacts/count", { host: "claude.ai" });
+  assert.equal(count.status, 200);
+  assert.ok(count.json.count >= 1);
+
+  // raw 预览在主站必须 404，在内容子域返回 200 + sandbox CSP
+  const rawMain = await request(service, `/__claude_local/artifacts/${slug}/raw`, { host: "claude.ai" });
+  assert.equal(rawMain.status, 404);
+  const rawSub = await request(service, `/__claude_local/artifacts/${slug}/raw`, { host: `${slug}.claudeusercontent.com` });
+  assert.equal(rawSub.status, 200);
+  assert.match(rawSub.headers["content-security-policy"], /^sandbox;/);
+
+  // 查看器外壳注入 data-frame-uuid 与 data-frame-uchost
+  const viewer = await request(service, `/code/artifact/${slug}?product=viewer`, { host: "claude.ai" });
+  assert.equal(viewer.status, 200);
+  assert.match(viewer.bytes.toString("utf8"), new RegExp(`data-frame-uuid="${slug}"`));
+  assert.match(viewer.bytes.toString("utf8"), new RegExp(`data-frame-uchost="${slug}\\.claudeusercontent\\.com"`));
 });
