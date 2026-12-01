@@ -67,6 +67,23 @@ export type ClaudeConfig = {
   codeShareHome?: boolean;
   /** 启动前把命令行建的会话加进 Desktop 的会话列表。 */
   importCliSessions?: boolean;
+  /** 开启手机遥控（本地 Desktop Bridge + 手机 Web/PWA 遥控页）。 */
+  remoteControl?: boolean;
+  /** 手机遥控监听 0.0.0.0（允许同 Wi-Fi / Tailscale 手机直连）。 */
+  remoteControlLan?: boolean;
+  /** 手机遥控固定端口（0 表示自动分配）。 */
+  remoteControlPort?: number;
+};
+
+export type RemoteControlInfo = {
+  enabled: boolean;
+  running?: boolean;
+  host?: string;
+  port?: number;
+  url?: string;
+  pairCode?: string;
+  environments?: Array<{ id: string; machineName?: string; directory?: string; online?: boolean }>;
+  sessions?: Array<{ id: string; title?: string; status?: string; pendingPermissions?: number }>;
 };
 
 /** 多语言文本：字符串，或 `{ en, zh, ... }`。 */

@@ -115,6 +115,8 @@ test("extension config inputs round-trip through text and say what is wrong", ()
   assert.deepEqual(configValues(schema, { x: "abc", token: "" }), { error: "「分钟」要填数字" });
 });
 
+import { encodeQr, qrSvgData } from "./qr.ts";
+
 test("the extension row says how a codexpp package is doing in the Claude page", () => {
   const item = (extra: Partial<ExtensionInfo>): ExtensionInfo => ({
     id: "demo", name: "Demo", version: "1.0.0", author: "", description: "", builtin: false, enabled: true, error: null,
@@ -129,4 +131,27 @@ test("the extension row says how a codexpp package is doing in the Claude page",
   assert.deepEqual(extensionRuntimeNote(item({ runtime: runtime({ status: "failed", error: "SyntaxError: x\n    at y" }) })), { tone: "error", text: "加载失败：SyntaxError: x" });
   assert.deepEqual(extensionRuntimeNote(item({ runtime: runtime({ error: "page: boom" }) })), { tone: "error", text: "已加载，运行中出错：page: boom" });
   assert.match(extensionRuntimeNote(item({ runtime: runtime({ unsupported: ["registerComposerAction"] }) }))!.text, /registerComposerAction/);
+});
+
+test("QR encoder produces valid ISO 18004 matrices with finder/timing patterns and SVG paths", () => {
+  const url = "http://192.168.1.42:54321/#pair=abcDEF1234567890";
+  const qr = encodeQr(url);
+  assert.equal(qr.size, qr.version * 4 + 17);
+  assert.ok(qr.version >= 2 && qr.version <= 10);
+  // Top-left 7x7 finder outer border and 3x3 center
+  for (let i = 0; i < 7; i++) {
+    assert.equal(qr.modules[0][i], true);
+    assert.equal(qr.modules[6][i], true);
+    assert.equal(qr.modules[i][0], true);
+    assert.equal(qr.modules[i][6], true);
+  }
+  assert.equal(qr.modules[3][3], true);
+  // Dark module at (size - 8, 8)
+  assert.equal(qr.modules[qr.size - 8][8], true);
+  // Timing pattern alternates
+  assert.equal(qr.modules[6][8], true);
+  assert.equal(qr.modules[6][9], false);
+  const svg = qrSvgData(url, 2);
+  assert.equal(svg.viewBoxSize, qr.size + 4);
+  assert.ok(svg.path.startsWith("M2,2h1v1h-1z"));
 });

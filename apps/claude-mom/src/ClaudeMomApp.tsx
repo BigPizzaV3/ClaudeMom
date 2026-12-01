@@ -1,8 +1,9 @@
 import { invoke } from "@tauri-apps/api/core";
 import { ask, open } from "@tauri-apps/plugin-dialog";
-import { Check, ChevronDown, Download, Eye, EyeOff, FolderOpen, Loader2, PackagePlus, Play, Plus, Puzzle, RefreshCw, Server, ShieldCheck, SlidersHorizontal, Square, Star, Trash2, X } from "lucide-react";
+import { Check, ChevronDown, Copy, Download, Eye, EyeOff, FolderOpen, Loader2, PackagePlus, Play, Plus, Puzzle, RefreshCw, Server, ShieldCheck, SlidersHorizontal, Smartphone, Square, Star, Trash2, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { API_FORMAT_LABELS, IMPORT_SOURCES, SOURCE_LABELS, WINDOW_PRESETS, claudeState, compareVersions, configInputText, configValues, emptyProfile, extensionRuntimeNote, formatWindow, hostOf, isOk, localizedText, modelLabel, normalizeModels, profileProblem, setupSteps, type ApiFormat, type ClaudeConfig, type ClaudeStatus, type CommandResult, type ExtensionConfigField, type ExtensionInfo, type MarketEntry, type UpstreamBook, type UpstreamModel, type UpstreamProfile, templateLabel } from "./model";
+import { API_FORMAT_LABELS, IMPORT_SOURCES, SOURCE_LABELS, WINDOW_PRESETS, claudeState, compareVersions, configInputText, configValues, emptyProfile, extensionRuntimeNote, formatWindow, hostOf, isOk, localizedText, modelLabel, normalizeModels, profileProblem, setupSteps, type ApiFormat, type ClaudeConfig, type ClaudeStatus, type CommandResult, type ExtensionConfigField, type ExtensionInfo, type MarketEntry, type RemoteControlInfo, type UpstreamBook, type UpstreamModel, type UpstreamProfile, templateLabel } from "./model";
+import { qrSvgData } from "./qr";
 import { checkForUpdate, currentVersion, installUpdate, type UpdateState } from "./updates";
 
 type Tab = "upstream" | "claude" | "extensions";
@@ -911,6 +912,135 @@ function Extensions({ threePMode, onNotice }: { threePMode: boolean; onNotice: (
 type ModelState = { modelReady: boolean; phase?: string; completedBytes?: number; totalBytes?: number; message?: string };
 
 /** 本地 SenseVoice 模型：状态、下载（约 230MB，和 Codex++ 共用 ~/.codex/speech-to-text）。 */
+function RemoteControlSection({ config, disabled, running, onConfigure }: {
+  config: ClaudeConfig;
+  disabled: boolean;
+  running: boolean;
+  onConfigure: (patch: Partial<ClaudeConfig>) => void;
+}) {
+  const [info, setInfo] = useState<RemoteControlInfo | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const enabled = config.remoteControl === true;
+
+  const refresh = useCallback(async () => {
+    if (!enabled || !running) {
+      setInfo(null);
+      return;
+    }
+    setLoading(true);
+    try {
+      const result = await invoke<CommandResult<RemoteControlInfo>>("claude_local_remote_info");
+      if (isOk(result)) setInfo(result);
+    } catch {
+      setInfo(null);
+    } finally {
+      setLoading(false);
+    }
+  }, [enabled, running]);
+
+  useEffect(() => {
+    void refresh();
+  }, [refresh]);
+
+  const qr = useMemo(() => {
+    if (!info?.enabled || !info.url) return null;
+    try {
+      return qrSvgData(info.url, 2);
+    } catch {
+      return null;
+    }
+  }, [info?.enabled, info?.url]);
+
+  const copyUrl = async () => {
+    if (!info?.url) return;
+    try {
+      await navigator.clipboard.writeText(info.url);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 2000);
+    } catch {}
+  };
+
+  const onlineEnvs = (info?.environments ?? []).filter((env) => env.online).length;
+  const sessionCount = info?.sessions?.length ?? 0;
+
+  return (
+    <section className="cm-card">
+      <Toggle
+        checked={enabled}
+        detail="在本地接管 Claude Remote Control / Dispatch 桥接，手机浏览器扫码即可发任务、看实时输出并审批工具权限（改完重启 Claude 生效）。"
+        disabled={disabled}
+        label="手机遥控（实验）"
+        onChange={(next) => onConfigure({ remoteControl: next })}
+      />
+      {enabled ? (
+        <>
+          <Toggle
+            checked={config.remoteControlLan ?? true}
+            detail="开：监听 0.0.0.0，同一 Wi-Fi 或 Tailscale 下的手机扫码直连。关：仅监听 127.0.0.1，配合自建隧道使用。"
+            disabled={disabled}
+            label="允许局域网扫码连接"
+            onChange={(next) => onConfigure({ remoteControlLan: next })}
+          />
+          <Field hint="留 0 表示每次自动分配端口；若配置 Tailscale / 隧道转发可填固定端口（如 8787）。" label="遥控端口">
+            <input
+              defaultValue={String(config.remoteControlPort ?? 0)}
+              disabled={disabled}
+              key={String(config.remoteControlPort ?? 0)}
+              max={65535}
+              min={0}
+              onBlur={(event) => {
+                const parsed = Number.parseInt(event.currentTarget.value, 10);
+                const next = Number.isFinite(parsed) && parsed >= 0 && parsed <= 65535 ? parsed : 0;
+                if (next !== (config.remoteControlPort ?? 0)) onConfigure({ remoteControlPort: next });
+              }}
+              onKeyDown={(event) => { if (event.key === "Enter") event.currentTarget.blur(); }}
+              type="number"
+            />
+          </Field>
+          {running && info?.enabled && info.url ? (
+            <div className="cm-remote-box">
+              {qr ? (
+                <svg
+                  aria-label="手机遥控配对二维码"
+                  className="cm-remote-qr"
+                  shapeRendering="crispEdges"
+                  viewBox={`0 0 ${qr.viewBoxSize} ${qr.viewBoxSize}`}
+                >
+                  <rect fill="#ffffff" height={qr.viewBoxSize} width={qr.viewBoxSize} x={0} y={0} />
+                  <path d={qr.path} fill="#111111" />
+                </svg>
+              ) : null}
+              <div className="cm-remote-meta">
+                <div className="cm-row-actions">
+                  <span className="cm-field-hint cm-grow">
+                    <Smartphone style={{ width: 13, height: 13, verticalAlign: "-2px", marginRight: 4 }} />
+                    在线环境 {onlineEnvs} · 远程会话 {sessionCount}
+                  </span>
+                </div>
+                <code className="cm-remote-link">{info.url}</code>
+                <div className="cm-row-actions">
+                  <button className="cm-btn cm-btn-small" onClick={() => void copyUrl()} type="button">
+                    {copied ? <Check /> : <Copy />}{copied ? "已复制" : "复制配对链接"}
+                  </button>
+                  <button className="cm-btn cm-btn-small" disabled={loading} onClick={() => void refresh()} type="button">
+                    <RefreshCw className={loading ? "cm-spin" : undefined} />刷新配对码
+                  </button>
+                </div>
+                <p className="cm-field-hint">配对链接为一次性凭证；扫码后可在手机浏览器「添加到主屏幕」作为 App 使用。所有工具权限均需手机人工确认。</p>
+              </div>
+            </div>
+          ) : (
+            <p className="cm-field-hint">
+              {running ? "正在读取配对信息，若刚打开开关请重新启动 Claude 使新配置生效。" : "启动 Claude 本地服务后，这里会生成手机扫码配对二维码。"}
+            </p>
+          )}
+        </>
+      ) : null}
+    </section>
+  );
+}
+
 function VoiceModel({ onReady }: { onReady: () => void }) {
   const [state, setState] = useState<ModelState | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -1028,6 +1158,8 @@ function ClaudeSettings({ status, busy, onConfigure, onAction, onVoice }: {
           onChange={(next) => onConfigure({ importCliSessions: next })}
         />
       </section>
+
+      <RemoteControlSection config={config} disabled={disabled} onConfigure={onConfigure} running={status.running} />
 
       <details className="cm-more">
         <summary>会话</summary>

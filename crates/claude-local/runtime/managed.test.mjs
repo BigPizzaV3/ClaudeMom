@@ -181,7 +181,7 @@ before(async () => {
     "audio/tone.mp3": Buffer.from([0x49, 0x44, 0x33]),
   });
   fs.mkdirSync(path.join(root, "runtime", "scripts"), { recursive: true });
-  for (const file of ["proxy.mjs", "conversation-service.mjs", "rpc.mjs", "runtime.mjs", "gateway.mjs", "responses.mjs", "official-assets.mjs", "extensions.mjs", "page-api.mjs", "ext-backend.mjs", "ext-backend-runner.mjs", "plugins.mjs", "connectors.mjs", "projects.mjs", "artifacts.mjs", "scripts/patch-dictation-start.mjs"]) {
+  for (const file of ["proxy.mjs", "conversation-service.mjs", "rpc.mjs", "runtime.mjs", "gateway.mjs", "responses.mjs", "official-assets.mjs", "extensions.mjs", "page-api.mjs", "ext-backend.mjs", "ext-backend-runner.mjs", "plugins.mjs", "connectors.mjs", "projects.mjs", "artifacts.mjs", "remote-bridge.mjs", "scripts/patch-dictation-start.mjs"]) {
     fs.copyFileSync(path.join(here, file), path.join(root, "runtime", file));
   }
   fs.copyFileSync(
@@ -2237,4 +2237,91 @@ test("Artifacts proxy enforces MCP origin/subdomain auth, raw preview isolation,
   assert.equal(viewer.status, 200);
   assert.match(viewer.bytes.toString("utf8"), new RegExp(`data-frame-uuid="${slug}"`));
   assert.match(viewer.bytes.toString("utf8"), new RegExp(`data-frame-uchost="${slug}\\.claudeusercontent\\.com"`));
+});
+
+test("Remote Control bridge enables opt-in mobile server, exposes pairing info, and routes Desktop bridge APIs", async () => {
+  // 默认实例未开启 CLAUDE_LOCAL_REMOTE_CONTROL：/__codex_claude_local/remote 回 enabled: false
+  const disabled = await request(service, "/__codex_claude_local/remote");
+  assert.equal(disabled.status, 200);
+  assert.equal(disabled.json.enabled, false);
+
+  // 开启 CLAUDE_LOCAL_REMOTE_CONTROL=1 启动独立受管实例
+  const remoteInst = await start({
+    CLAUDE_LOCAL_REMOTE_CONTROL: "1",
+    CLAUDE_LOCAL_REMOTE_PORT: "0",
+    CLAUDE_LOCAL_REMOTE_POLL_MS: "300",
+    CLAUDE_LOCAL_STATE_FILE: path.join(root, "state-remote.json"),
+  });
+  try {
+    // 开启后 bootstrap 与 desktop/features 自动放开 Remote Control 与 Cowork Dispatch 开关
+    const boot = await request(remoteInst, "/api/bootstrap", { host: "claude.ai" });
+    assert.equal(boot.status, 200);
+    const featNames = boot.json.current_user_access.features.map((f) => f.feature);
+    assert.ok(featNames.includes("claude_code_remote_control"));
+    assert.ok(featNames.includes("cowork_remote_control"));
+    const desktopFeats = await request(remoteInst, "/api/desktop/features", { host: "claude.ai" });
+    assert.equal(desktopFeats.status, 200);
+    assert.equal(desktopFeats.json.features["2216414644"]?.value, true);
+    assert.equal(desktopFeats.json.features["939257113"]?.value, true);
+
+    // /__codex_claude_local/remote 返回配对码和本地端口
+    const info = await request(remoteInst, "/__codex_claude_local/remote");
+    assert.equal(info.status, 200);
+    assert.equal(info.json.enabled, true);
+    assert.ok(info.json.port > 0);
+    assert.ok(info.json.pairCode);
+
+    // Desktop 走 api.anthropic.com 注册环境
+    const reg = await request(remoteInst, "/v1/environments/bridge", {
+      host: "api.anthropic.com",
+      body: { machine_name: "Test-Mac", directory: "/tmp/demo" },
+    });
+    assert.equal(reg.status, 200);
+    const envId = reg.json.environment_id;
+    assert.match(envId, /^env_[0-9a-f]+$/);
+
+    // 手机通过配对码登录并在该环境发起任务，Desktop 经 api.anthropic.com work/poll 收到任务
+    const mobilePort = info.json.port;
+    const pairRes = await new Promise((resolve, reject) => {
+      const body = JSON.stringify({ code: info.json.pairCode });
+      const req = http.request({
+        hostname: "127.0.0.1",
+        port: mobilePort,
+        path: "/api/remote/pair",
+        method: "POST",
+        headers: { "content-type": "application/json", "content-length": Buffer.byteLength(body) },
+      }, (res) => {
+        res.resume();
+        res.on("end", () => resolve({ status: res.statusCode, cookie: res.headers["set-cookie"][0].split(";")[0] }));
+      });
+      req.on("error", reject);
+      req.end(body);
+    });
+    assert.equal(pairRes.status, 200);
+
+    const pollP = request(remoteInst, `/v1/environments/${envId}/work/poll`, { host: "api.anthropic.com" });
+    const createRes = await new Promise((resolve, reject) => {
+      const body = JSON.stringify({ environmentId: envId, title: "Mobile Task", prompt: "hello desktop" });
+      const req = http.request({
+        hostname: "127.0.0.1",
+        port: mobilePort,
+        path: "/api/remote/sessions",
+        method: "POST",
+        headers: { "content-type": "application/json", "content-length": Buffer.byteLength(body), cookie: pairRes.cookie },
+      }, (res) => {
+        const chunks = [];
+        res.on("data", (c) => chunks.push(c));
+        res.on("end", () => resolve({ status: res.statusCode, json: JSON.parse(Buffer.concat(chunks).toString("utf8")) }));
+      });
+      req.on("error", reject);
+      req.end(body);
+    });
+    assert.equal(createRes.status, 201);
+
+    const polled = await pollP;
+    assert.equal(polled.status, 200);
+    assert.equal(polled.json.data.id, createRes.json.session.id);
+  } finally {
+    await stop(remoteInst);
+  }
 });

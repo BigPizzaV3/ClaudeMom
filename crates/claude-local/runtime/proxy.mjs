@@ -32,6 +32,7 @@ import { createGatewayStreamParser, createStateStore, gatewayBetaHeader, gateway
 import { responsesRequest } from "./gateway.mjs";
 import { createOfficialAssets, createFrameAssets, loadCoworkSystemPrompt } from "./official-assets.mjs";
 import { createArtifactService } from "./artifacts.mjs";
+import { createRemoteBridge } from "./remote-bridge.mjs";
 import { EXTENSION_PREFIX, PAGE_PACKAGE_PREFIX, PAGE_RUNTIME_PATH, createExtensions, createPagePlan } from "./extensions.mjs";
 import { createBackendHost, defaultRunnerPath } from "./ext-backend.mjs";
 import { PAGE_API_PREFIX, createPageApi } from "./page-api.mjs";
@@ -617,6 +618,22 @@ const artifactService = createArtifactService({
   log,
 });
 
+const REMOTE_CONTROL_ENABLED = process.env.CLAUDE_LOCAL_REMOTE_CONTROL === "1";
+const remoteBridge = createRemoteBridge({
+  apiBaseUrl: "https://api.anthropic.com",
+  ...(process.env.CLAUDE_LOCAL_REMOTE_TOKEN ? { accessToken: process.env.CLAUDE_LOCAL_REMOTE_TOKEN } : {}),
+  ...(process.env.CLAUDE_LOCAL_REMOTE_POLL_MS ? { pollTimeoutMs: Number(process.env.CLAUDE_LOCAL_REMOTE_POLL_MS) } : {}),
+  log,
+});
+if (REMOTE_CONTROL_ENABLED) {
+  const remotePort = Number(process.env.CLAUDE_LOCAL_REMOTE_PORT ?? 0);
+  const remoteHost = process.env.CLAUDE_LOCAL_REMOTE_HOST || "127.0.0.1";
+  remoteBridge.startMobileServer({
+    port: Number.isFinite(remotePort) && remotePort >= 0 ? remotePort : 0,
+    host: remoteHost,
+  }).catch((error) => console.error(`remote-bridge mobile server failed: ${error.message}`));
+}
+
 function ensureConv(uuid) {
   if (!CONV_STATE.has(uuid)) {
     CONV_STATE.set(uuid, {
@@ -808,6 +825,10 @@ const ARTIFACT_ACCESS_FEATURES = {
   cobalt_plinth: "available",
   wiggle: "available",
   mcp_artifacts: "available",
+  ...(REMOTE_CONTROL_ENABLED ? {
+    claude_code_remote_control: "available",
+    cowork_remote_control: "available",
+  } : {}),
 };
 
 function applyArtifactAccess(access) {
@@ -1441,6 +1462,15 @@ function mockApi(req, res, url) {
         experiment: null, experimentResult: null,
       };
     }
+    // 开启手机遥控时同时放开 Cowork Dispatch（mobile channel + CCR eligible）桌面开关。
+    if (REMOTE_CONTROL_ENABLED) {
+      for (const id of ["2216414644", "939257113"]) {
+        features[id] = {
+          value: true, on: true, off: false, source: "force",
+          experiment: null, experimentResult: null,
+        };
+      }
+    }
     return json(res, { features });
   }
 
@@ -1586,6 +1616,7 @@ function mockApi(req, res, url) {
     });
   }
   if (projectApi.handleChannels(req, res, url, p)) return;
+  if (remoteBridge.handleBridgeApi(req, res, url, "https://api.anthropic.com")) return;
   // 代码会话/环境（epitaxy 路由）：(n ?? Ra).filter 要求字段为数组
   if (/^\/v1\//.test(p)) {
     return json(res, {
@@ -3202,6 +3233,18 @@ function handle(req, res, hostHeader) {
           memberships: BOOTSTRAP.memberships,
         });
       }
+      if (req.method === "POST" && url.pathname === "/api/oauth/validate") {
+        return readBody(req, () => json(res, { valid: true }));
+      }
+      if (req.method === "GET" && url.pathname === "/api/claude_code_penguin_mode") {
+        return json(res, { enabled: false });
+      }
+      if (req.method === "GET" && url.pathname === "/api/claude_code_grove") {
+        return json(res, { grove_enabled: false });
+      }
+      if (req.method === "GET" && /^\/api\/oauth\/organizations\/[^/]+\/referral\/eligibility$/.test(url.pathname)) {
+        return json(res, { eligible: false });
+      }
       if (req.method === "GET" && /^\/api\/claude_cli\/bootstrap/.test(url.pathname)) {
         return json(res, { client_data: {}, settings: {}, config: {}, enabled: true, environments: [], sessions: [], plugins: [], items: [], data: [] });
       }
@@ -3209,9 +3252,20 @@ function handle(req, res, hostHeader) {
         return json(res, { settings: {}, config: {}, enabled: true, data: [], items: [], sessions: [], environments: [] });
       }
       if (artifactService.handleFrameApi(req.method, url, req, res)) return;
-      if (/^\/api\/eval\//.test(url.pathname) || url.pathname === "/api/directory/server-urls" ||
+      if (/^\/api\/eval(?:-authed)?\//.test(url.pathname) || url.pathname === "/api/directory/server-urls" ||
           /^\/api\/frame\//.test(url.pathname) || (req.method === "GET" && url.pathname === "/api/artifacts/mcp")) {
         return readBody(req, () => {
+          if (/^\/api\/eval(?:-authed)?\//.test(url.pathname)) {
+            return json(res, REMOTE_CONTROL_ENABLED
+              ? {
+                  status: 200,
+                  features: {
+                    tengu_ccr_bridge: { defaultValue: true },
+                    tengu_ccr_bridge_multi_session: { defaultValue: true },
+                  },
+                }
+              : {});
+          }
           if (url.pathname === "/api/directory/server-urls") {
             return json(res, { claude_ai: "https://claude.ai", api: "https://api.anthropic.com" });
           }
@@ -3262,6 +3316,7 @@ function handle(req, res, hostHeader) {
         return readBody(req, (raw) => forwardGateway(req, res, url.pathname + url.search, raw));
       }
       if (projectApi.handleChannels(req, res, url, url.pathname.replace(/\/+$/, ""))) return;
+      if (remoteBridge.handleBridgeApi(req, res, url, "https://api.anthropic.com")) return;
       if (req.method === "GET" && url.pathname === "/v1/code/github/org-connection/installations-status") {
         return json(res, { installations: [], org_connection: null, connected: false, viewer: null });
       }
@@ -3670,6 +3725,11 @@ const outer = http.createServer((req, res) => {
   }
   if (artifactService.handleFrameApi(req.method, u, req, res)) return;
   if (projectApi.handleChannels(req, res, u, u.pathname.replace(/\/+$/, ""))) return;
+  if (req.method === "GET" && u.pathname === "/__codex_claude_local/remote") {
+    const info = remoteBridge.pairingInfo();
+    return json(res, info ? { enabled: true, ...info } : { enabled: false });
+  }
+  if (remoteBridge.handleBridgeApi(req, res, u, `http://127.0.0.1:${listeningPort}`)) return;
   // 会话 apiHost=127.0.0.1:8899 时，托管设置/policy 也会打到这里：本地 mock，别转 magpie
   if (/^\/api\/claude_cli\/bootstrap/.test(u.pathname)) {
     return json(res, { client_data: {}, settings: {}, config: {}, enabled: true, environments: [], sessions: [], plugins: [], items: [], data: [] });
@@ -3812,6 +3872,7 @@ function shutdown() {
   backendHost?.stopAll();
   frameAssets?.close();
   officialAssets?.close();
+  remoteBridge.close();
   outer.close(() => process.exit(0));
   for (const socket of clientSockets) socket.destroy();
   setTimeout(() => process.exit(0), 1000).unref();
