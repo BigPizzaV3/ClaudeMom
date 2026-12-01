@@ -120,6 +120,10 @@ const ASSETS: &[(&str, &[u8])] = &[
         include_bytes!("../runtime/projects.mjs"),
     ),
     (
+        "artifacts.mjs",
+        include_bytes!("../runtime/artifacts.mjs"),
+    ),
+    (
         "demo/index.html",
         include_bytes!("../runtime/demo/index.html"),
     ),
