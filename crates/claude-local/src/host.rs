@@ -18,6 +18,8 @@ use crate::settings::ClaudeLocalSettings;
 pub struct Upstream {
     /// Anthropic 兼容的根地址：请求发到 `{root}/v1/messages`（与 `ANTHROPIC_BASE_URL` 同一语义）。
     pub root: String,
+    /// Empty/anthropic preserves the existing Messages API; openai_responses uses the local adapter.
+    pub api_format: String,
     pub token: String,
     pub default_model: String,
     /// Haiku 档（标题生成等小任务）用的模型。
@@ -64,6 +66,7 @@ pub trait Host: Send + Sync {
             .map(|upstream| {
                 serde_json::json!({
                     "root": upstream.root,
+                    "apiFormat": upstream.api_format,
                     "token": sha_hex(&upstream.token),
                     "model": upstream.default_model,
                     "small": upstream.small_model,

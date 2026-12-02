@@ -147,20 +147,24 @@ mod tests {
 
     #[test]
     fn windows_install_dirs_cover_installers_that_only_update_the_registry_path() {
-        // 用 / 开头的路径代替盘符，在非 Windows 上也算绝对路径。
+        // 临时目录在当前平台是绝对路径；/pf 在 Windows 上只有根目录、没有盘符。
+        let root = std::env::temp_dir().join("claude-node-install-dirs");
+        let program_files = root.join("pf");
+        let local = root.join("local");
+        let roaming = root.join("roaming");
         let env = |name: &str| -> Option<std::ffi::OsString> {
             match name {
-                "ProgramFiles" => Some("/pf".into()),
-                "LOCALAPPDATA" => Some("/local".into()),
-                "APPDATA" => Some("/roaming".into()),
+                "ProgramFiles" => Some(program_files.clone().into_os_string()),
+                "LOCALAPPDATA" => Some(local.clone().into_os_string()),
+                "APPDATA" => Some(roaming.clone().into_os_string()),
                 "USERPROFILE" => Some("relative-is-ignored".into()),
                 _ => None,
             }
         };
         let dirs = windows_install_dirs(env);
-        assert_eq!(dirs[0], PathBuf::from("/pf").join("nodejs"));
-        assert!(dirs.contains(&PathBuf::from("/local").join("Volta").join("bin")));
-        assert!(dirs.contains(&PathBuf::from("/roaming").join("fnm").join("aliases").join("default")));
+        assert_eq!(dirs[0], program_files.join("nodejs"));
+        assert!(dirs.contains(&local.join("Volta").join("bin")));
+        assert!(dirs.contains(&roaming.join("fnm").join("aliases").join("default")));
         // 没设置或不是绝对路径的变量不产生候选。
         assert!(!dirs.iter().any(|dir| dir.starts_with("relative-is-ignored")));
         assert_eq!(dirs.len(), 4);

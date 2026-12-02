@@ -2,7 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { ask, open } from "@tauri-apps/plugin-dialog";
 import { Check, ChevronDown, Download, Eye, EyeOff, FolderOpen, Loader2, PackagePlus, Play, Plus, Puzzle, RefreshCw, Server, ShieldCheck, SlidersHorizontal, Square, Star, Trash2, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { IMPORT_SOURCES, SOURCE_LABELS, WINDOW_PRESETS, claudeState, compareVersions, configInputText, configValues, emptyProfile, extensionRuntimeNote, formatWindow, hostOf, isOk, localizedText, modelLabel, normalizeModels, profileProblem, setupSteps, type ClaudeConfig, type ClaudeStatus, type CommandResult, type ExtensionConfigField, type ExtensionInfo, type MarketEntry, type UpstreamBook, type UpstreamModel, type UpstreamProfile, templateLabel } from "./model";
+import { API_FORMAT_LABELS, IMPORT_SOURCES, SOURCE_LABELS, WINDOW_PRESETS, claudeState, compareVersions, configInputText, configValues, emptyProfile, extensionRuntimeNote, formatWindow, hostOf, isOk, localizedText, modelLabel, normalizeModels, profileProblem, setupSteps, type ApiFormat, type ClaudeConfig, type ClaudeStatus, type CommandResult, type ExtensionConfigField, type ExtensionInfo, type MarketEntry, type UpstreamBook, type UpstreamModel, type UpstreamProfile, templateLabel } from "./model";
 import { checkForUpdate, currentVersion, installUpdate, type UpdateState } from "./updates";
 
 type Tab = "upstream" | "claude" | "extensions";
@@ -62,7 +62,7 @@ export function ClaudeMomApp() {
   };
 
   const acceptBook = useCallback((result: CommandResult<UpstreamBook>, keepSelection?: string | null) => {
-    const next = { profiles: result.profiles ?? [], activeId: result.activeId ?? null };
+    const next = { profiles: (result.profiles ?? []).map((profile) => ({ ...profile, apiFormat: profile.apiFormat ?? "anthropic" as const })), activeId: result.activeId ?? null };
     setBook(next);
     const wanted = keepSelection ?? null;
     const target = next.profiles.find((profile) => profile.id === wanted) ?? next.profiles.find((profile) => profile.id === next.activeId) ?? next.profiles[0] ?? null;
@@ -190,7 +190,7 @@ export function ClaudeMomApp() {
   const fetchModels = () =>
     run("models", async () => {
       if (!draft) return;
-      const result = await invoke<CommandResult<{ models: UpstreamModel[] }>>("claude_mom_fetch_models", { baseUrl: draft.baseUrl, apiKey: draft.apiKey });
+      const result = await invoke<CommandResult<{ models: UpstreamModel[] }>>("claude_mom_fetch_models", { baseUrl: draft.baseUrl, apiKey: draft.apiKey, apiFormat: draft.apiFormat });
       if (!isOk(result)) return say(result.message, "error");
       const ids = result.models.map((model) => model.id);
       setDraft((current) => {
@@ -230,7 +230,7 @@ export function ClaudeMomApp() {
               <span className="cm-item-name">{profile.name || hostOf(profile.baseUrl)}</span>
               <span className="cm-item-sub">{profile.model ? modelLabel(profile, profile.model) : hostOf(profile.baseUrl)}</span>
             </span>
-            {profile.source !== "manual" ? <span className="cm-tag">{SOURCE_LABELS[profile.source] ?? profile.source}</span> : null}
+            {profile.apiFormat === "openai_responses" ? <span className="cm-tag">Responses</span> : profile.source !== "manual" ? <span className="cm-tag">{SOURCE_LABELS[profile.source] ?? profile.source}</span> : null}
           </button>
         ))}
         {draft && !draft.id ? (
@@ -477,6 +477,11 @@ function UpstreamEditor({ draft, active, dirty, busy, onChange, onSave, onActiva
         <div className="cm-card-label">连接</div>
         {editConnection ? (
           <div className="cm-form">
+            <Field label="接口协议">
+              <select value={draft.apiFormat ?? "anthropic"} onChange={(event) => set({ apiFormat: event.currentTarget.value as ApiFormat })}>
+                {Object.entries(API_FORMAT_LABELS).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+              </select>
+            </Field>
             <Field label="Base URL">
               <input autoComplete="off" onChange={(event) => set({ baseUrl: event.currentTarget.value })} placeholder="https://api.example.com" spellCheck={false} value={draft.baseUrl} />
             </Field>
@@ -488,6 +493,7 @@ function UpstreamEditor({ draft, active, dirty, busy, onChange, onSave, onActiva
         ) : (
           <div className="cm-card-line">
             <span className="cm-mono cm-ellipsis" title={draft.baseUrl}>{draft.baseUrl}</span>
+            <span className="cm-tag">{API_FORMAT_LABELS[draft.apiFormat ?? "anthropic"]}</span>
             {draft.source !== "manual" ? <span className="cm-tag">来自 {SOURCE_LABELS[draft.source] ?? draft.source}</span> : null}
             <button className="cm-link" onClick={() => setEditConnection(true)} type="button">修改</button>
           </div>
