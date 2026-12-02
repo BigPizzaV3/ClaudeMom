@@ -25,6 +25,14 @@ test("模型列表去重，默认模型排第一", () => {
   assert.deepEqual(normalizeModels(["b", " a ", "b", ""], "a"), ["a", "b"]);
 });
 
+test("Responses 接口保留 /v1，Anthropic 仍使用根地址", () => {
+  const profile = { ...emptyProfile(), baseUrl: "https://responses.example/v1", model: "gpt-6-astra", apiFormat: "openai_responses" as const };
+  assert.equal(profileProblem(profile), null);
+  assert.match(profileProblem({ ...profile, baseUrl: "https://responses.example/v1/responses" }) ?? "", /不要带 \/responses/);
+  assert.match(profileProblem({ ...profile, apiFormat: "anthropic" }) ?? "", /不要带 \/v1/);
+  assert.equal(emptyProfile().apiFormat, "anthropic");
+});
+
 test("状态文案：已连接、运行中、外部打开、未启动", () => {
   assert.deepEqual(claudeState(null, null), { text: "正在检测 Claude…", tone: "busy" });
   assert.equal(claudeState(status({ connected: true }), null).tone, "ok");

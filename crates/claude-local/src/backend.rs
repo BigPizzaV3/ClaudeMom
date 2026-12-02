@@ -72,6 +72,14 @@ const ASSETS: &[(&str, &[u8])] = &[
         include_bytes!("../runtime/runtime.mjs"),
     ),
     (
+        "responses.mjs",
+        include_bytes!("../runtime/responses.mjs"),
+    ),
+    (
+        "gateway.mjs",
+        include_bytes!("../runtime/gateway.mjs"),
+    ),
+    (
         "official-assets.mjs",
         include_bytes!("../runtime/official-assets.mjs"),
     ),
@@ -2027,6 +2035,7 @@ fn start_backend(
             desktop_resources(&source_app()),
         )
         .env("CLAUDE_LOCAL_GATEWAY_URL", &upstream.root)
+        .env("CLAUDE_LOCAL_GATEWAY_API_FORMAT", &upstream.api_format)
         .env("CLAUDE_LOCAL_GATEWAY_KEY", &upstream.token)
         .env("CLAUDE_LOCAL_GATEWAY_MODEL", &upstream.default_model)
         .env("CLAUDE_LOCAL_GATEWAY_SMALL_MODEL", &upstream.small_model)
