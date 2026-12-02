@@ -619,8 +619,19 @@ const artifactService = createArtifactService({
 });
 
 const REMOTE_CONTROL_ENABLED = process.env.CLAUDE_LOCAL_REMOTE_CONTROL === "1";
+const remoteStateFile = process.env.CLAUDE_LOCAL_STATE_FILE
+  ? path.join(path.dirname(process.env.CLAUDE_LOCAL_STATE_FILE), "remote-bridge-state.json")
+  : null;
 const remoteBridge = createRemoteBridge({
   apiBaseUrl: "https://api.anthropic.com",
+  ...(remoteStateFile ? { stateFile: remoteStateFile } : {}),
+  getModels: () => ({
+    defaultModel: runtime.model,
+    models: runtime.models.map((id) => ({
+      id,
+      name: runtime.modelNames?.[id]?.name || id,
+    })),
+  }),
   ...(process.env.CLAUDE_LOCAL_REMOTE_TOKEN ? { accessToken: process.env.CLAUDE_LOCAL_REMOTE_TOKEN } : {}),
   ...(process.env.CLAUDE_LOCAL_REMOTE_POLL_MS ? { pollTimeoutMs: Number(process.env.CLAUDE_LOCAL_REMOTE_POLL_MS) } : {}),
   log,
@@ -1462,14 +1473,42 @@ function mockApi(req, res, url) {
         experiment: null, experimentResult: null,
       };
     }
-    // 开启手机遥控时同时放开 Cowork Dispatch（mobile channel + CCR eligible）桌面开关。
+    // 开启手机遥控时同时放开桌面端 Remote Control (rc-serve / rcAutoEnable) 与 Cowork Dispatch 开关：
+    // 1183214304=isServeGateOn, 3764441751=isAcceptGateOn, 592261068=cardFolderPickerOn,
+    // 133902057=use /v1/code/sessions, 30891128=unattended serving,
+    // 2392971184=rcAutoEnable main gate, 2229805612=auto-enable default, 976614668=user reconnect,
+    // 2216414644/939257113=Cowork Dispatch mobile channel & CCR eligible。
     if (REMOTE_CONTROL_ENABLED) {
-      for (const id of ["2216414644", "939257113"]) {
+      for (const id of [
+        "1183214304",
+        "3764441751",
+        "592261068",
+        "133902057",
+        "30891128",
+        "2392971184",
+        "2229805612",
+        "976614668",
+        "2216414644",
+        "939257113",
+      ]) {
         features[id] = {
           value: true, on: true, off: false, source: "force",
           experiment: null, experimentResult: null,
         };
       }
+      // 1410651677 = rc-serve 运行时配置：默认随账号开启服务、允许无文件夹模式、启用 watch SSE 与 work secret 附着。
+      features["1410651677"] = {
+        value: {
+          defaultServeOn: true,
+          defaultFollowsAutoRc: true,
+          offerNoFolder: true,
+          watchSessions: true,
+          attachWithWorkSecret: true,
+          resumeStoppedSessions: true,
+        },
+        on: true, off: false, source: "force",
+        experiment: null, experimentResult: null,
+      };
     }
     return json(res, { features });
   }
@@ -1568,22 +1607,6 @@ function mockApi(req, res, url) {
       created_at: Math.floor(Date.now() / 1000),
     });
   }
-  // /v1/code/sessions/watch 是 EventSource：必须 text/event-stream
-  // 实测桌面端也会直接对 /v1/code/sessions 开 EventSource；按 Accept 分流，
-  // 否则 EventSource 收到 application/json 会中断连接，Code 面板永远停在骨架屏。
-  const wantsSse = req.headers.accept?.includes("text/event-stream");
-  if (p === "/v1/code/sessions/watch" || p.startsWith("/v1/code/sessions/watch") ||
-      (wantsSse && /^\/v1\//.test(p))) {
-    res.writeHead(200, {
-      "content-type": "text/event-stream",
-      "cache-control": "no-store",
-      connection: "keep-alive",
-    });
-    res.write(`event: keep_alive\ndata: {}\n\n`);
-    const ka = setInterval(() => res.write(`event: keep_alive\ndata: {}\n\n`), 25000);
-    res.on("close", () => clearInterval(ka));
-    return;
-  }
   // Code 会话列表（/v1/code/sessions）：支持按 chat_project_id 过滤。
   if (/^\/v1\/code\/sessions$/.test(p) && method === "GET" && url.searchParams.get("chat_project_id")) {
     const projectId = url.searchParams.get("chat_project_id");
@@ -1617,6 +1640,19 @@ function mockApi(req, res, url) {
   }
   if (projectApi.handleChannels(req, res, url, p)) return;
   if (remoteBridge.handleBridgeApi(req, res, url, "https://api.anthropic.com")) return;
+  // 兜底其他 /v1/* EventSource，避免误回 application/json 中断桌面端连接。
+  const wantsSse = req.headers.accept?.includes("text/event-stream");
+  if (wantsSse && /^\/v1\//.test(p)) {
+    res.writeHead(200, {
+      "content-type": "text/event-stream",
+      "cache-control": "no-store",
+      connection: "keep-alive",
+    });
+    res.write(`event: keep_alive\ndata: {}\n\n`);
+    const ka = setInterval(() => res.write(`event: keep_alive\ndata: {}\n\n`), 25000);
+    res.on("close", () => clearInterval(ka));
+    return;
+  }
   // 代码会话/环境（epitaxy 路由）：(n ?? Ra).filter 要求字段为数组
   if (/^\/v1\//.test(p)) {
     return json(res, {
@@ -2168,7 +2204,19 @@ function forwardGateway(req, res, requestPath, raw) {
   let body = raw;
   const requested = new URL(requestPath, "http://localhost");
   if (req.method === "POST" && requested.pathname === "/v1/messages") {
-    try { body = gatewayBody(runtime, raw); }
+    const cliSid = requestSessionId(req.headers, raw);
+    const overrideModel = remoteBridge.resolveModelOverride(cliSid);
+    let nextRaw = raw;
+    if (overrideModel) {
+      try {
+        const parsed = JSON.parse(raw.toString("utf8"));
+        if (parsed && typeof parsed === "object") {
+          parsed.model = overrideModel;
+          nextRaw = Buffer.from(JSON.stringify(parsed));
+        }
+      } catch {}
+    }
+    try { body = gatewayBody(overrideModel ? { ...runtime, model: overrideModel } : runtime, nextRaw); }
     catch { return json(res, { error: "Invalid model request" }, 400); }
   }
   const target = gatewayTarget(runtime, requestPath);

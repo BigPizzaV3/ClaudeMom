@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import http from "node:http";
+import os from "node:os";
+import path from "node:path";
 import { once } from "node:events";
 import { test } from "node:test";
 import { createRemoteBridge } from "./remote-bridge.mjs";
@@ -142,9 +145,25 @@ test("Desktop bridge + CCR v2 + Mobile Web/PWA full bidirectional flow with perm
     assert.match(envId, /^env_[0-9a-f]+$/);
     assert.ok(reg.json.environment_secret);
 
-    // 没有任务时 work/poll 超时回 204
+    // 没有任务时 work/poll 超时回 200 + null（Desktop J5 强校验 status===200，CLI 同样识别 !data）
     const emptyPoll = await httpReq(bridgePort, `/v1/environments/${envId}/work/poll`);
-    assert.equal(emptyPoll.status, 204);
+    assert.equal(emptyPoll.status, 200);
+    assert.equal(emptyPoll.json, null);
+
+    // Desktop 拉取 resume_token、环境列表与 /v1/code/sessions/watch SSE
+    const tokenRes = await httpReq(bridgePort, "/v1/code/sessions?limit=1&include_trigger_sessions=true");
+    assert.equal(tokenRes.status, 200);
+    assert.match(tokenRes.json.resume_token, /^rt_\d+$/);
+    const envListRes = await httpReq(bridgePort, "/v1/environment_providers/private/organizations/org-1/environments?included_worker_types=cowork");
+    assert.equal(envListRes.status, 200);
+    assert.equal(envListRes.json.environments.length, 1);
+    assert.equal(envListRes.json.environments[0].environment_id, envId);
+    assert.equal(envListRes.json.environments[0].bridge_info.directory, "/Users/me/app");
+
+    const watchStream = openSse(bridgePort, "/v1/code/sessions/watch?include_trigger_sessions=true");
+    assert.equal(await watchStream.ready, 200);
+    const syncEvt = await watchStream.waitFor((e) => e.event === "sync");
+    assert.ok(syncEvt);
 
     // 3. Desktop 挂起长轮询，同时手机端发起新任务 -> 立即唤醒 Desktop
     const pollPromise = httpReq(bridgePort, `/v1/environments/${envId}/work/poll`);
@@ -156,6 +175,20 @@ test("Desktop bridge + CCR v2 + Mobile Web/PWA full bidirectional flow with perm
     assert.equal(created.status, 201);
     const sessionId = created.json.session.id;
     assert.match(sessionId, /^session_[0-9a-f]+$/);
+    assert.equal(created.json.session.config.origin, "web_claude_ai");
+
+    const addedEvt = await watchStream.waitFor((e) => e.event === "added" && e.data?.id === sessionId);
+    assert.equal(addedEvt.data.environment_id, envId);
+    watchStream.close();
+
+    // Desktop PUT /v1/code/sessions/:id 更新标题与 client_metadata
+    const putTitle = await httpReq(bridgePort, `/v1/code/sessions/${sessionId}`, {
+      method: "PUT",
+      body: { title: "Desktop renamed", client_metadata: { desktop_rc_refusal: { title: "none" } } },
+    });
+    assert.equal(putTitle.status, 200);
+    assert.equal(putTitle.json.session.title, "Desktop renamed");
+    assert.equal(putTitle.json.session.client_metadata.desktop_rc_refusal.title, "none");
 
     const polled = await pollPromise;
     assert.equal(polled.status, 200);
@@ -165,6 +198,8 @@ test("Desktop bridge + CCR v2 + Mobile Web/PWA full bidirectional flow with perm
     assert.equal(secret.version, 1);
     assert.equal(secret.api_base_url, "https://api.anthropic.com");
     assert.ok(secret.session_ingress_token.startsWith("sk-ant-si-"));
+    const jwtPayload = JSON.parse(Buffer.from(secret.session_ingress_token.slice("sk-ant-si-".length).split(".")[1], "base64url").toString("utf8"));
+    assert.equal(jwtPayload.session_id, sessionId);
 
     // ack + /bridge epoch 校验
     assert.equal((await httpReq(bridgePort, `/v1/environments/${envId}/work/${polled.json.id}/ack`, { method: "POST", body: {} })).status, 200);
@@ -267,5 +302,163 @@ test("Desktop bridge + CCR v2 + Mobile Web/PWA full bidirectional flow with perm
   } finally {
     await bridge.close();
     await new Promise((r) => bridgeServer.close(r));
+  }
+});
+
+test("POST /v1/code/sessions returns cse_ id, model/mode/title controls, persistence, and old session wake", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "remote-bridge-test-"));
+  const stateFile = path.join(tmpDir, "remote-bridge-state.json");
+  const models = [
+    { id: "model-alpha", name: "Alpha Pro" },
+    { id: "model-beta", name: "Beta Fast" },
+  ];
+  const makeInstance = () => createRemoteBridge({
+    apiBaseUrl: "https://api.anthropic.com",
+    pollTimeoutMs: 120,
+    keepaliveMs: 5000,
+    stateFile,
+    getModels: () => ({ defaultModel: "model-alpha", models }),
+  });
+
+  let bridge = makeInstance();
+  let bridgeServer = http.createServer((req, res) => {
+    const url = new URL(req.url, "http://127.0.0.1");
+    if (!bridge.handleBridgeApi(req, res, url, "https://api.anthropic.com")) {
+      res.writeHead(404).end();
+    }
+  });
+  let bridgePort = await new Promise((resolve) => bridgeServer.listen(0, "127.0.0.1", () => resolve(bridgeServer.address().port)));
+  let { port: mobilePort } = await bridge.startMobileServer({ port: 0, host: "127.0.0.1" });
+
+  let savedSessionId = "";
+  try {
+    // 1. Mobile HTML 内联脚本语法校验
+    const htmlRes = await httpReq(mobilePort, "/");
+    assert.equal(htmlRes.status, 200);
+    const scriptMatch = htmlRes.text.match(/<script>([\s\S]*?)<\/script>/);
+    assert.ok(scriptMatch, "expected inline script");
+    new Function(scriptMatch[1]);
+
+    // 2. Desktop 点击单会话 Remote Control 开关 -> POST /v1/code/sessions 必须返回 cse_ 前缀
+    const reg = await httpReq(bridgePort, "/v1/environments/bridge", {
+      method: "POST",
+      body: { machine_name: "Mac-Mini", directory: "/Users/me/proj", max_sessions: 4 },
+    });
+    const envId = reg.json.environment_id;
+
+    const desktopCreate = await httpReq(bridgePort, "/v1/code/sessions", {
+      method: "POST",
+      body: { title: "Desktop existing chat", tags: ["remote-control-sdk"], config: { cwd: "/Users/me/proj", model: "model-alpha" } },
+    });
+    assert.equal(desktopCreate.status, 200);
+    assert.match(desktopCreate.json.session.id, /^cse_[0-9a-f]+$/);
+    assert.equal(desktopCreate.json.session.environment_id, envId);
+    const cseId = desktopCreate.json.session.id;
+
+    // 3. 配对后通过 cse_* 或 session_* 均可打开、切模型、切权限模式、改标题
+    const pair = await httpReq(mobilePort, "/api/remote/pair", {
+      method: "POST",
+      body: { code: bridge.mintPairCode() },
+    });
+    const cookie = pair.headers["set-cookie"][0].split(";")[0];
+
+    const overview = await httpReq(mobilePort, "/api/remote/overview", { headers: { cookie } });
+    assert.equal(overview.status, 200);
+    assert.equal(overview.json.defaultModel, "model-alpha");
+    assert.equal(overview.json.models.length, 2);
+
+    const detailByCse = await httpReq(mobilePort, `/api/remote/sessions/${cseId}`, { headers: { cookie } });
+    assert.equal(detailByCse.status, 200);
+    savedSessionId = detailByCse.json.session.id;
+
+    const workerStream = openSse(bridgePort, `/v1/code/sessions/${cseId}/worker/events/stream?from_sequence_num=0`);
+    const cliUuid = "11111111-2222-4333-8444-555555555555";
+    try {
+      assert.equal(await workerStream.ready, 200);
+      // 上报 init 事件绑定 cliSessionId
+      await httpReq(bridgePort, `/v1/code/sessions/${cseId}/worker/events`, {
+        method: "POST",
+        body: { events: [{ payload: { type: "system", subtype: "init", session_id: cliUuid, model: "claude-sonnet-4-6" } }] },
+      });
+      // 1) 原生 claude-* 模型发 set_model 给 worker
+      assert.equal((await httpReq(mobilePort, `/api/remote/sessions/${savedSessionId}/model`, {
+        method: "POST", headers: { cookie }, body: { model: "claude-opus-4-6" },
+      })).status, 200);
+      const modelEvt = await workerStream.waitFor((e) => e.event === "client_event" && e.data?.payload?.request?.subtype === "set_model");
+      assert.equal(modelEvt.data.payload.request.model, "claude-opus-4-6");
+      // 2) 第三方 Magpie 模型走代理按 cliSessionId 透明覆盖，不向 Claude Code 发会被拒的 set_model
+      assert.equal((await httpReq(mobilePort, `/api/remote/sessions/${savedSessionId}/model`, {
+        method: "POST", headers: { cookie }, body: { model: "model-beta" },
+      })).status, 200);
+      assert.equal(bridge.resolveModelOverride(cliUuid), "model-beta");
+
+      assert.equal((await httpReq(mobilePort, `/api/remote/sessions/${savedSessionId}/mode`, {
+        method: "POST", headers: { cookie }, body: { mode: "acceptEdits" },
+      })).status, 200);
+      const modeEvt = await workerStream.waitFor((e) => e.event === "client_event" && e.data?.payload?.request?.subtype === "set_permission_mode");
+      assert.equal(modeEvt.data.payload.request.mode, "acceptEdits");
+
+      assert.equal((await httpReq(mobilePort, `/api/remote/sessions/${savedSessionId}/title`, {
+        method: "POST", headers: { cookie }, body: { title: "Renamed Chat" },
+      })).status, 200);
+      const renameEvt = await workerStream.waitFor((e) => e.event === "client_event" && e.data?.payload?.request?.subtype === "rename_session");
+      assert.equal(renameEvt.data.payload.request.title, "Renamed Chat");
+    } finally {
+      workerStream.close();
+    }
+  } finally {
+    await bridge.close();
+    await new Promise((r) => bridgeServer.close(r));
+  }
+
+  // 4. 模拟代理重启：从 stateFile 恢复旧会话，发消息时自动唤醒重新注册的 Desktop
+  bridge = makeInstance();
+  bridgeServer = http.createServer((req, res) => {
+    const url = new URL(req.url, "http://127.0.0.1");
+    if (!bridge.handleBridgeApi(req, res, url, "https://api.anthropic.com")) {
+      res.writeHead(404).end();
+    }
+  });
+  bridgePort = await new Promise((resolve) => bridgeServer.listen(0, "127.0.0.1", () => resolve(bridgeServer.address().port)));
+  ({ port: mobilePort } = await bridge.startMobileServer({ port: 0, host: "127.0.0.1" }));
+  try {
+    const pair = await httpReq(mobilePort, "/api/remote/pair", {
+      method: "POST",
+      body: { code: bridge.mintPairCode() },
+    });
+    const cookie = pair.headers["set-cookie"][0].split(";")[0];
+
+    const restored = await httpReq(mobilePort, `/api/remote/sessions/${savedSessionId}`, { headers: { cookie } });
+    assert.equal(restored.status, 200);
+    assert.equal(restored.json.session.title, "Renamed Chat");
+    assert.equal(restored.json.session.model, "model-beta");
+    assert.equal(restored.json.session.permissionMode, "acceptEdits");
+
+    const reg2 = await httpReq(bridgePort, "/v1/environments/bridge", {
+      method: "POST",
+      body: { machine_name: "Mac-Mini", directory: "/Users/me/proj", max_sessions: 4 },
+    });
+    const envId2 = reg2.json.environment_id;
+    const pollPromise = httpReq(bridgePort, `/v1/environments/${envId2}/work/poll`);
+    const wakeMsg = await httpReq(mobilePort, `/api/remote/sessions/${savedSessionId}/messages`, {
+      method: "POST",
+      headers: { cookie },
+      body: { text: "continue old session" },
+    });
+    assert.equal(wakeMsg.status, 200);
+    const wokenWork = await pollPromise;
+    assert.equal(wokenWork.status, 200);
+    assert.equal(wokenWork.json.data.id, savedSessionId);
+
+    // 删除会话
+    assert.equal((await httpReq(mobilePort, `/api/remote/sessions/${savedSessionId}`, {
+      method: "DELETE",
+      headers: { cookie },
+    })).status, 200);
+    assert.equal((await httpReq(mobilePort, `/api/remote/sessions/${savedSessionId}`, { headers: { cookie } })).status, 404);
+  } finally {
+    await bridge.close();
+    await new Promise((r) => bridgeServer.close(r));
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
