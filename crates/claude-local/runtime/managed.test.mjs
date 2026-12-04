@@ -116,6 +116,8 @@ async function start(extra = {}, runtimeDir = path.join(root, "runtime")) {
       CLAUDE_LOCAL_STATE_FILE: path.join(root, "state.json"),
       CLAUDE_LOCAL_ARTIFACT_ROOT: path.join(root, "artifacts"),
       CLAUDE_LOCAL_FRAME_ROOT: path.join(root, "frame-runtime"),
+      CLAUDE_LOCAL_SKILLS_ROOT: path.join(root, "skills"),
+      CLAUDE_LOCAL_SKILLS_SOURCES: "[]",
       CLAUDE_LOCAL_CACHE_DIR: path.join(root, "cache"),
       CLAUDE_LOCAL_WEB_I18N_DIR: path.join(root, "catalogs"),
       CLAUDE_LOCAL_GATEWAY_URL: `http://127.0.0.1:${gatewayPort}/gw/desktop`,
@@ -181,7 +183,7 @@ before(async () => {
     "audio/tone.mp3": Buffer.from([0x49, 0x44, 0x33]),
   });
   fs.mkdirSync(path.join(root, "runtime", "scripts"), { recursive: true });
-  for (const file of ["proxy.mjs", "conversation-service.mjs", "rpc.mjs", "runtime.mjs", "gateway.mjs", "responses.mjs", "official-assets.mjs", "extensions.mjs", "page-api.mjs", "ext-backend.mjs", "ext-backend-runner.mjs", "plugins.mjs", "connectors.mjs", "projects.mjs", "artifacts.mjs", "remote-bridge.mjs", "scripts/patch-dictation-start.mjs"]) {
+  for (const file of ["proxy.mjs", "conversation-service.mjs", "rpc.mjs", "runtime.mjs", "gateway.mjs", "responses.mjs", "official-assets.mjs", "extensions.mjs", "page-api.mjs", "ext-backend.mjs", "ext-backend-runner.mjs", "plugins.mjs", "connectors.mjs", "projects.mjs", "skills.mjs", "artifacts.mjs", "remote-bridge.mjs", "remote-ui.html", "scripts/patch-dictation-start.mjs"]) {
     fs.copyFileSync(path.join(here, file), path.join(root, "runtime", file));
   }
   fs.copyFileSync(
@@ -1512,6 +1514,133 @@ test("installed template lists its example skills as disabled so Claude does not
     assert.equal(download.json.error.type, "not_found_error");
   } finally {
     await stop(instance);
+  }
+});
+
+test("1p recorded mode exposes local skills, serves .skill zips, and persists uploaded skill ZIPs across restarts", async () => {
+  const { buildZip, parseZip } = await import("./skills.mjs");
+  const skillsRoot = path.join(root, "skills-e2e-store");
+  const claudeHomeSkills = path.join(root, "skills-e2e-home");
+  const skillsPluginRoot = path.join(root, "skills-e2e-plugin");
+
+  // 1. 预置 ~/.claude/skills 里的本地技能
+  fs.mkdirSync(path.join(claudeHomeSkills, "code-review", "scripts"), { recursive: true });
+  fs.writeFileSync(
+    path.join(claudeHomeSkills, "code-review", "SKILL.md"),
+    "---\nname: code-review\ndescription: Local CLI review skill\n---\n\nAlways review diffs carefully.\n"
+  );
+  fs.writeFileSync(path.join(claudeHomeSkills, "code-review", "scripts", "lint.sh"), "#!/bin/sh\necho ok\n");
+
+  // 2. 预置 skills-plugin 里 magpie 同步的用户技能与桌面端内置技能（内置应被跳过）
+  const pluginOrg = path.join(skillsPluginRoot, "acc-1", "org-1");
+  fs.mkdirSync(path.join(pluginOrg, "skills", "magpie-helper"), { recursive: true });
+  fs.mkdirSync(path.join(pluginOrg, "skills", "setup-claude"), { recursive: true });
+  fs.writeFileSync(path.join(pluginOrg, "manifest.json"), JSON.stringify({
+    skills: [
+      { skillId: "magpie-1", name: "magpie-helper", creatorType: "user", enabled: true },
+      { skillId: "setup-claude", name: "setup-claude", creatorType: "anthropic", enabled: true },
+    ],
+  }));
+  fs.writeFileSync(
+    path.join(pluginOrg, "skills", "magpie-helper", "SKILL.md"),
+    "---\nname: magpie-helper\ndescription: Synced by magpie\n---\n\nMagpie body.\n"
+  );
+  fs.writeFileSync(
+    path.join(pluginOrg, "skills", "setup-claude", "SKILL.md"),
+    "---\nname: setup-claude\ndescription: Builtin\n---\n\nBuiltin.\n"
+  );
+
+  const env = {
+    CLAUDE_LOCAL_SKILLS_ROOT: skillsRoot,
+    CLAUDE_LOCAL_SKILLS_SOURCES: JSON.stringify([
+      { kind: "claude-home", path: claudeHomeSkills },
+      { kind: "skills-plugin", path: skillsPluginRoot },
+    ]),
+  };
+
+  let uploadedId = "";
+  const first = await start(env);
+  try {
+    // 列表与「自定义 → Skills → 我的」均可见本机已有技能且不含内置 setup-claude
+    const list = await request(first, "/api/organizations/local/skills/list-skills?include_wiggle_skills=true&entrypoint=local-agent", { host: "claude.ai" });
+    assert.equal(list.status, 200);
+    const names = list.json.skills.map((s) => s.name).sort();
+    assert.deepEqual(names, ["code-review", "magpie-helper"]);
+    const codeReview = list.json.skills.find((s) => s.name === "code-review");
+    assert.equal(codeReview.enabled, true);
+    assert.equal(codeReview.creator_type, "user");
+
+    const mine = await request(first, "/api/organizations/local/library/mine?kind=skill", { host: "claude.ai" });
+    assert.equal(mine.status, 200);
+    assert.deepEqual(mine.json.items.map((item) => item.name).sort(), ["code-review", "magpie-helper"]);
+    assert.equal(mine.json.items[0].viewer.installed.can_toggle, true);
+
+    // 下载 .skill 包给 Cowork 挂载
+    const dl = await request(first, `/api/organizations/local/skills/download-dot-skill-file?skill_id=${encodeURIComponent(codeReview.id)}&entrypoint=local-agent`, { host: "claude.ai" });
+    assert.equal(dl.status, 200);
+    assert.equal(dl.headers["content-type"], "application/zip");
+    const unpacked = parseZip(dl.bytes);
+    assert.equal(unpacked.commonTopDir, "code-review");
+    assert.ok(unpacked.files.some((f) => f.path === "SKILL.md"));
+    assert.ok(unpacked.files.some((f) => f.path === "scripts/lint.sh" && f.data.toString("utf8").includes("echo ok")));
+
+    // 通过「添加 Skill」上传自定义技能 ZIP（保留 SKILL.md、脚本与模板）
+    const zipBuf = buildZip([
+      { name: "deploy-pack/SKILL.md", data: Buffer.from("---\nname: deploy-pack\ndescription: Custom deploy pack\n---\n\nRun deploy script.\n") },
+      { name: "deploy-pack/scripts/deploy.sh", data: Buffer.from("#!/bin/sh\necho deploy\n"), mode: 0o755 },
+      { name: "deploy-pack/templates/release.md", data: Buffer.from("# Release {{version}}\n") },
+    ]);
+    const boundary = "----ClaudeMomSkillBoundary";
+    const multipartBody = Buffer.concat([
+      Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="deploy-pack.zip"\r\nContent-Type: application/zip\r\n\r\n`),
+      zipBuf,
+      Buffer.from(`\r\n--${boundary}--\r\n`),
+    ]);
+    const up = await request(first, "/api/organizations/local/skills/upload-skill?overwrite=false&only_if_contained=true", {
+      host: "claude.ai",
+      method: "POST",
+      type: `multipart/form-data; boundary=${boundary}`,
+      body: multipartBody,
+    });
+    assert.equal(up.status, 200);
+    assert.deepEqual(up.json.validation_errors, []);
+    assert.equal(up.json.only_if_contained, true);
+    assert.equal(up.json.skill.name, "deploy-pack");
+    assert.equal(up.json.skill.enabled, true);
+    uploadedId = up.json.skill.id;
+
+    // 关闭 code-review 开关，验证持久化
+    const dis = await request(first, "/api/organizations/local/skills/disable-skill", {
+      host: "claude.ai",
+      method: "POST",
+      body: { skill_id: codeReview.id },
+    });
+    assert.equal(dis.status, 200);
+    assert.equal(dis.json.skill.enabled, false);
+  } finally {
+    await stop(first);
+  }
+
+  // 重启本地服务后，上传的 ZIP 技能（含脚本和模板）与启停状态均保留
+  const second = await start(env);
+  try {
+    const list2 = await request(second, "/api/organizations/local/skills/list-skills", { host: "claude.ai" });
+    assert.equal(list2.status, 200);
+    const deploy = list2.json.skills.find((s) => s.id === uploadedId);
+    const review = list2.json.skills.find((s) => s.name === "code-review");
+    assert.ok(deploy, "uploaded skill must survive restart");
+    assert.equal(deploy.enabled, true);
+    assert.equal(review.enabled, false, "disabled toggle must survive restart");
+
+    const dl2 = await request(second, `/api/organizations/local/skills/download-dot-skill-file?skill_id=${encodeURIComponent(uploadedId)}`, { host: "claude.ai" });
+    assert.equal(dl2.status, 200);
+    const parsed2 = parseZip(dl2.bytes);
+    assert.deepEqual(
+      parsed2.files.map((f) => f.path).sort(),
+      ["SKILL.md", "scripts/deploy.sh", "templates/release.md"]
+    );
+  } finally {
+    await stop(second);
   }
 });
 

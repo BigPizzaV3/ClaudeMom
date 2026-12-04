@@ -73,6 +73,13 @@ export type ClaudeConfig = {
   remoteControlLan?: boolean;
   /** 手机遥控固定端口（0 表示自动分配）。 */
   remoteControlPort?: number;
+  /** 后台自动接管直接双击启动的官方 Claude Desktop。 */
+  autoTakeover?: boolean;
+};
+
+export type AutostartStatus = {
+  supported: boolean;
+  enabled: boolean;
 };
 
 export type RemoteControlInfo = {

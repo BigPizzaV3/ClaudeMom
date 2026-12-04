@@ -53,6 +53,9 @@ pub struct ClaudeLocalSettings {
     pub remote_control_lan: bool,
     /// 手机遥控固定端口（0 表示自动分配可用端口）。
     pub remote_control_port: u16,
+    /// 自动接管原版 Claude Desktop：ClaudeMom 在后台运行时，发现用户直接双击启动了未带代理参数的
+    /// 官方 Claude，且上游与证书均已就绪时，自动优雅关闭并改由本地服务重新拉起（默认关）。
+    pub auto_takeover: bool,
 }
 
 impl Default for ClaudeLocalSettings {
@@ -80,6 +83,7 @@ impl Default for ClaudeLocalSettings {
             remote_control: false,
             remote_control_lan: true,
             remote_control_port: 0,
+            auto_takeover: false,
         }
     }
 }

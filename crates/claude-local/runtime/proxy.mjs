@@ -32,12 +32,13 @@ import { createGatewayStreamParser, createStateStore, gatewayBetaHeader, gateway
 import { responsesRequest } from "./gateway.mjs";
 import { createOfficialAssets, createFrameAssets, loadCoworkSystemPrompt } from "./official-assets.mjs";
 import { createArtifactService } from "./artifacts.mjs";
-import { createRemoteBridge } from "./remote-bridge.mjs";
+import { createRemoteBridge, rewriteSystemModelHint } from "./remote-bridge.mjs";
 import { EXTENSION_PREFIX, PAGE_PACKAGE_PREFIX, PAGE_RUNTIME_PATH, createExtensions, createPagePlan } from "./extensions.mjs";
 import { createBackendHost, defaultRunnerPath } from "./ext-backend.mjs";
 import { PAGE_API_PREFIX, createPageApi } from "./page-api.mjs";
 import { DIRECTORY_MARKETPLACE, installablePlugin, installedDirectoryRecord, libraryItem, pluginRecord, pluginRepository, zipSubtree } from "./plugins.mjs";
 import { createBlobStore, createProjectApi, withProjectContext, withProjectMessages } from "./projects.mjs";
+import { createSkillService } from "./skills.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const runtime = runtimeConfig();
@@ -617,6 +618,10 @@ const artifactService = createArtifactService({
   localAccount: ACCOUNT,
   log,
 });
+const SKILLS_ROOT = process.env.CLAUDE_LOCAL_SKILLS_ROOT || (
+  STATE_FILE ? path.join(path.dirname(STATE_FILE), "skills") : path.join(here, "skills")
+);
+const skillService = createSkillService({ stateDir: SKILLS_ROOT, log });
 
 const REMOTE_CONTROL_ENABLED = process.env.CLAUDE_LOCAL_REMOTE_CONTROL === "1";
 const remoteStateFile = process.env.CLAUDE_LOCAL_STATE_FILE
@@ -1099,9 +1104,16 @@ let REST_CONV_TEMPLATE = null;
  * 模板里录下的 Anthropic 示例技能，内容只能从 Anthropic 下载，本地模式一个都装不上。
  * 原样标成「已启用」的话，Claude 每次同步都要去下载、全部失败（0 downloaded / 5 failed）。
  */
-function offlineSkills(data) {
-  if (!Array.isArray(data?.skills)) return data;
-  return { ...data, skills: data.skills.map((skill) => ({ ...skill, enabled: false })) };
+function loadRecordedSkills() {
+  if (dataManaged) return [];
+  const f = path.join(POC_MOCK, "api", "skills.json");
+  if (!fs.existsSync(f)) return [];
+  try {
+    const data = JSON.parse(fs.readFileSync(f, "utf8"));
+    return Array.isArray(data?.skills) ? data.skills : [];
+  } catch {
+    return [];
+  }
 }
 
 // 记忆（#43）：本地网关没有记忆合成，模型请求也不带记忆。这里只让设置页读写的形状对得上
@@ -1385,6 +1397,11 @@ function mockApi(req, res, url) {
     });
   }
 
+  const skillOrgRoute = /^\/api\/organizations\/[^/]+\/(skills(?:\/.*)?)$/.exec(p)?.[1];
+  if (skillOrgRoute && skillService.handleSkillApi(req, res, url, skillOrgRoute, { recordedSkills: loadRecordedSkills() })) {
+    return;
+  }
+
   // 录制下来的真实接口形状（mock/api/*.json）
   const apiMap = [
     [/\/reflections\/settings$/, "reflections_settings"],
@@ -1392,7 +1409,6 @@ function mockApi(req, res, url) {
     [/\/mcp\/remote_servers_with_connection$/, "mcp_servers"],
     [/^\/api\/account_profile$/, "account_profile"],
     [/\/trial_status$/, "trial_status"],
-    [/\/skills\/list-skills$/, "skills"],
     [/\/experiences\/claude_web$/, "experiences"],
   ];
   for (const [re, slug] of apiMap) {
@@ -1401,7 +1417,6 @@ function mockApi(req, res, url) {
       if (!dataManaged && fs.existsSync(f)) {
         try {
           const data = JSON.parse(fs.readFileSync(f, "utf8"));
-          if (slug === "skills") return json(res, offlineSkills(data));
           return slug === "account_profile"
             ? jsonWithActiveOrg(res, normalizeAccountProfile(data))
             : json(res, data);
@@ -1423,7 +1438,6 @@ function mockApi(req, res, url) {
             avatar: null, pixel_avatar: null, avatar_image_url: null, display_avatar: null,
           },
           trial_status: { eligible: false, in_trial: false, trial_status: null },
-          skills: { skills: [] },
           experiences: { experiences: [], rules: { global: { rate_limit: null, cooldown: null }, placements: {}, tiers: {} } },
         };
         return slug === "account_profile"
@@ -1761,11 +1775,6 @@ function mockApi(req, res, url) {
   }
   if (p === "/api/organizations") {
     return jsonWithActiveOrg(res, { organizations: [ORG], data: [ORG], items: [ORG] });
-  }
-  if (/\/skills\/download-dot-skill-file/.test(p)) {
-    // 技能内容在 Anthropic 服务器上，本地拿不到。列表里已经都标成未启用（offlineSkills），
-    // 用户手动打开时回一个明确的 404，而不是 204 空体（Claude 会报「Response body is null」）。
-    return json(res, { type: "error", error: { type: "not_found_error", message: "本地模式没有这个技能的内容" } }, 404);
   }
   // 登录后组织选择页的数据源；item 的 uuid 要放在客户端读的位置（否则 join 打成 /undefined/join）
   if (p === "/api/organizations/discoverable") {
@@ -2211,8 +2220,14 @@ function forwardGateway(req, res, requestPath, raw) {
       try {
         const parsed = JSON.parse(raw.toString("utf8"));
         if (parsed && typeof parsed === "object") {
+          const prevModel = parsed.model || "";
+          const friendly = runtime.modelNames?.[overrideModel]?.name || overrideModel;
           parsed.model = overrideModel;
+          if (parsed.system) {
+            parsed.system = rewriteSystemModelHint(parsed.system, overrideModel, friendly);
+          }
           nextRaw = Buffer.from(JSON.stringify(parsed));
+          log(`remote model override (${cliSid || "single"}): ${prevModel} -> ${overrideModel} (${friendly})`);
         }
       } catch {}
     }
@@ -2424,7 +2439,16 @@ function isHtmlResponse(status, headers) {
     !headers["content-encoding"];
 }
 
+// downloads.claude.ai 不可达时的短时熔断：避免桌面版重连 3 次卡住 Binary preflight 90 秒才回退到本地已装 CLI。
+let claudeReleaseUnreachableUntil = 0;
+
 function proxyUpstream(req, res, url) {
+  const isClaudeRelease = url.hostname === "downloads.claude.ai" && url.pathname.startsWith("/claude-code-releases/");
+  if (isClaudeRelease && Date.now() < claudeReleaseUnreachableUntil) {
+    res.writeHead(502, upstreamFailureHeaders(req));
+    res.end("upstream unavailable (fast fallback)\n");
+    return;
+  }
   const cacheKey = `${url.host}${url.pathname}${url.search}`;
   const cp = cachePathFor(cacheKey);
   const metaPath = `${cp}.json`;
@@ -2450,9 +2474,13 @@ function proxyUpstream(req, res, url) {
       path: target.pathname + target.search,
       method: req.method,
       headers,
-      timeout: 20000,
+      timeout: isClaudeRelease ? 5000 : 20000,
     },
     (up) => {
+      if (isClaudeRelease) {
+        claudeReleaseUnreachableUntil = 0;
+        upstreamReq.setTimeout(0);
+      }
       if (!canCache) {
         // 边收边转：Claude Code 安装包（上百 MB）、Cowork 虚拟机镜像（GB 级）以前要整个读进内存才开始回，
         // 下载器在这段时间收不到一个字节，空闲超时（IDLE_TIMEOUT）就放弃了。
@@ -2499,6 +2527,9 @@ function proxyUpstream(req, res, url) {
       // 已经开始转发了，没法再换成兜底响应；断开让客户端知道没收全。
       log(`UPSTREAM FAIL ${url.pathname} (mid-stream): ${err.message}`);
       return res.destroy();
+    }
+    if (isClaudeRelease) {
+      claudeReleaseUnreachableUntil = Date.now() + 60_000;
     }
     if (serveCachedStaticAsset(req, res, url)) return;
     // 动态接口不能回放其它会话的缓存；文档仍沿用本地外壳兜底。
@@ -2840,11 +2871,23 @@ function pluginApi(req, res, url, p) {
     json(res, { plugins: enabledOnly ? installed().map((entry) => pluginRecord(entry, true)) : [], has_more: false });
     return true;
   }
-  // 「您的插件」：只接按种类查插件的那种读法，其余（skill、分组）留给通用的空列表。
-  if (method === "GET" && route === "library/mine" && url.searchParams.get("kind") === "plugin" &&
-      !url.searchParams.has("group_by_kind")) {
-    json(res, { items: installed().map(libraryItem), next_cursor: null });
-    return true;
+  // 「您的插件 / Skills → 我的」：支持按 plugin、skill 或组合筛选；group_by_kind 交由通用空列表处理。
+  if (method === "GET" && route === "library/mine" && !url.searchParams.has("group_by_kind")) {
+    const kinds = url.searchParams.getAll("kind").map((k) => k.trim().toLowerCase()).filter(Boolean);
+    const wantPlugins = kinds.length === 0 || kinds.includes("plugin");
+    const wantSkills = kinds.length === 0 || kinds.includes("skill");
+    if (wantPlugins || wantSkills) {
+      const q = (url.searchParams.get("q") ?? "").trim().toLowerCase();
+      const source = url.searchParams.get("source") ?? "";
+      const pluginItems = wantPlugins
+        ? installed()
+            .filter((entry) => !q || [entry.name, entry.slug, entry.summary].some((text) => String(text ?? "").toLowerCase().includes(q)))
+            .map(libraryItem)
+        : [];
+      const skillItems = wantSkills ? skillService.libraryMineItems({ q, source }) : [];
+      json(res, { items: [...skillItems, ...pluginItems], next_cursor: null });
+      return true;
+    }
   }
   // 组织目录：合并式插件页的「您的插件」、搜索、连接器详情页（按 id 查）都读它。
   if (method === "GET" && route === "directory/plugins") {

@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { once } from "node:events";
 import { test } from "node:test";
-import { createRemoteBridge } from "./remote-bridge.mjs";
+import { createRemoteBridge, rewriteSystemModelHint } from "./remote-bridge.mjs";
 
 function httpReq(port, pathname, { method = "GET", body, headers = {} } = {}) {
   const raw = body === undefined ? null : Buffer.from(typeof body === "string" ? body : JSON.stringify(body));
@@ -332,12 +332,18 @@ test("POST /v1/code/sessions returns cse_ id, model/mode/title controls, persist
 
   let savedSessionId = "";
   try {
-    // 1. Mobile HTML 内联脚本语法校验
+    // 1. Mobile HTML 内联脚本语法校验 + 双样式结构 + favicon
     const htmlRes = await httpReq(mobilePort, "/");
     assert.equal(htmlRes.status, 200);
+    assert.match(htmlRes.text, /id="app"/);
+    assert.match(htmlRes.text, /id="m"/);
+    assert.match(htmlRes.text, /data-style="chat"/);
     const scriptMatch = htmlRes.text.match(/<script>([\s\S]*?)<\/script>/);
     assert.ok(scriptMatch, "expected inline script");
     new Function(scriptMatch[1]);
+    const favRes = await httpReq(mobilePort, "/favicon.ico");
+    assert.equal(favRes.status, 200);
+    assert.match(favRes.headers["content-type"], /image\/svg\+xml/);
 
     // 2. Desktop 点击单会话 Remote Control 开关 -> POST /v1/code/sessions 必须返回 cse_ 前缀
     const reg = await httpReq(bridgePort, "/v1/environments/bridge", {
@@ -364,6 +370,7 @@ test("POST /v1/code/sessions returns cse_ id, model/mode/title controls, persist
 
     const overview = await httpReq(mobilePort, "/api/remote/overview", { headers: { cookie } });
     assert.equal(overview.status, 200);
+    assert.equal(typeof overview.json.hostName, "string");
     assert.equal(overview.json.defaultModel, "model-alpha");
     assert.equal(overview.json.models.length, 2);
 
@@ -450,15 +457,127 @@ test("POST /v1/code/sessions returns cse_ id, model/mode/title controls, persist
     assert.equal(wokenWork.status, 200);
     assert.equal(wokenWork.json.data.id, savedSessionId);
 
-    // 删除会话
+    // 删除会话 + 退出登录清除 Cookie
     assert.equal((await httpReq(mobilePort, `/api/remote/sessions/${savedSessionId}`, {
       method: "DELETE",
       headers: { cookie },
     })).status, 200);
     assert.equal((await httpReq(mobilePort, `/api/remote/sessions/${savedSessionId}`, { headers: { cookie } })).status, 404);
+    const logoutRes = await httpReq(mobilePort, "/api/remote/logout", { method: "POST" });
+    assert.equal(logoutRes.status, 200);
+    assert.match(logoutRes.headers["set-cookie"][0], /Max-Age=0/);
   } finally {
     await bridge.close();
     await new Promise((r) => bridgeServer.close(r));
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("rewriteSystemModelHint and concurrent multi-session cliSessionId auto-binding keep models isolated", async () => {
+  // 1. 系统提示词中的模型标注（含带点号的模型 ID，如 gpt-5.6-terra[1m]）完整替换并保留 cache_control
+  const blocks = [
+    { type: "text", text: "You are Claude Code." },
+    {
+      type: "text",
+      text: "You are powered by the model named gpt-5.6-terra[1m]. The exact model ID is gpt-5.6-terra[1m]. Keep answers concise.",
+      cache_control: { type: "ephemeral" },
+    },
+  ];
+  const rewritten = rewriteSystemModelHint(blocks, "mythos-magpie-9614455465", "DeepSeek-V4.1-Flash · DeepSeek");
+  assert.equal(rewritten[0].text, "You are Claude Code.");
+  assert.equal(
+    rewritten[1].text,
+    "You are powered by the model named DeepSeek-V4.1-Flash · DeepSeek. The exact model ID is mythos-magpie-9614455465. Keep answers concise.",
+  );
+  assert.deepEqual(rewritten[1].cache_control, { type: "ephemeral" });
+
+  // 字符串形式也支持
+  const rewrittenStr = rewriteSystemModelHint(
+    "Intro.\nYou are powered by the model named gpt-5.6-terra. The exact model ID is gpt-5.6-terra.",
+    "mythos-magpie-4489631186",
+    "Gemini 3.8 Flash",
+  );
+  assert.equal(
+    rewrittenStr,
+    "Intro.\nYou are powered by the model named Gemini 3.8 Flash. The exact model ID is mythos-magpie-4489631186.",
+  );
+
+  // 2. 两个远程会话并发运行、切换不同模型时，首条请求自动绑定各自的 cliSessionId，后续互不串模型
+  const bridge = createRemoteBridge({ pollTimeoutMs: 120, keepaliveMs: 5000 });
+  const sA = bridge.createSession({ title: "Session A", model: "model-alpha" });
+  const sB = bridge.createSession({ title: "Session B", model: "model-beta" });
+  bridge.sendSetModel(sA, "model-alpha");
+  bridge.sendSetModel(sB, "model-beta");
+
+  const fakeStream = { writableEnded: false, destroyed: false, write: () => true, end: () => {} };
+  sA.workerStreams.add(fakeStream);
+  sA.status = "running";
+
+  const uuidA = "aaaaaaaa-1111-4222-8333-444444444444";
+  const uuidB = "bbbbbbbb-1111-4222-8333-444444444444";
+
+  assert.equal(bridge.resolveModelOverride(uuidA), "model-alpha");
+  assert.equal(sA.cliSessionId, uuidA);
+
+  // 会话 B 同时启动运行 -> 自动绑定到 uuidB（因 sA 已绑定）
+  sB.workerStreams.add(fakeStream);
+  sB.status = "running";
+  assert.equal(bridge.resolveModelOverride(uuidB), "model-beta");
+  assert.equal(sB.cliSessionId, uuidB);
+
+  // 两者同时运行期间各自保持独立覆盖，且动态切模型立即生效
+  bridge.sendSetModel(sA, "model-gamma");
+  assert.equal(bridge.resolveModelOverride(uuidA), "model-gamma");
+  assert.equal(bridge.resolveModelOverride(uuidB), "model-beta");
+
+  await bridge.close();
+});
+
+test("mobile HTTP rejects malformed cookies cleanly, blocks offline target environments, and serves favicon", async () => {
+  const bridge = createRemoteBridge({ pollTimeoutMs: 120, keepaliveMs: 5000 });
+  const { port: mobilePort } = await bridge.startMobileServer({ port: 0, host: "127.0.0.1" });
+  const bridgeServer = http.createServer((req, res) => {
+    const url = new URL(req.url, "http://127.0.0.1");
+    if (!bridge.handleBridgeApi(req, res, url, "https://api.anthropic.com")) {
+      res.writeHead(404).end();
+    }
+  });
+  const bridgePort = await new Promise((resolve) => bridgeServer.listen(0, "127.0.0.1", () => resolve(bridgeServer.address().port)));
+  try {
+    // 畸形百分号 Cookie 不抛 URIError，正常回 401
+    const badCookie = await httpReq(mobilePort, "/api/remote/overview", {
+      headers: { cookie: "bad=%E0%A4%A; claude_remote_token=%ZZ" },
+    });
+    assert.equal(badCookie.status, 401);
+
+    // favicon 返回 SVG
+    const fav = await httpReq(mobilePort, "/favicon.ico");
+    assert.equal(fav.status, 200);
+    assert.match(fav.headers["content-type"], /image\/svg\+xml/);
+
+    // 显式指定离线工作区时拒绝创建，返回 409 environment_offline
+    const reg = await httpReq(bridgePort, "/v1/environments/bridge", {
+      method: "POST",
+      body: { machine_name: "Mac", directory: "/tmp/offline-proj" },
+    });
+    const envId = reg.json.environment_id;
+    await httpReq(bridgePort, `/v1/environments/bridge/${envId}/offline`, { method: "POST", body: {} });
+
+    const pair = await httpReq(mobilePort, "/api/remote/pair", {
+      method: "POST",
+      body: { code: bridge.mintPairCode() },
+    });
+    const cookie = pair.headers["set-cookie"][0].split(";")[0];
+
+    const createRes = await httpReq(mobilePort, "/api/remote/sessions", {
+      method: "POST",
+      headers: { cookie },
+      body: { environmentId: envId, title: "Should fail" },
+    });
+    assert.equal(createRes.status, 409);
+    assert.equal(createRes.json.error, "environment_offline");
+  } finally {
+    await bridge.close();
+    await new Promise((r) => bridgeServer.close(r));
   }
 });

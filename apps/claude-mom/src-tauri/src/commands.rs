@@ -227,6 +227,9 @@ pub async fn claude_local_configure(config: claude_local::ClaudeLocalSettings) -
 
 #[tauri::command]
 pub async fn claude_local_action(action: String) -> CommandResult<Value> {
+    if action == "stop" {
+        crate::takeover::pause_after_manual_stop();
+    }
     match tauri::async_runtime::spawn_blocking(move || claude_local::perform(&action)).await {
         Ok(Ok(result)) => ok(&result.message, serde_json::to_value(result.status).unwrap_or_default()),
         Ok(Err(error)) => {
@@ -234,6 +237,37 @@ pub async fn claude_local_action(action: String) -> CommandResult<Value> {
             failed(&format!("{error:#}"), status.unwrap_or_else(|| json!({})))
         }
         Err(error) => failed(&format!("操作失败：{error}"), json!({})),
+    }
+}
+
+#[tauri::command]
+pub fn claude_mom_autostart_status() -> CommandResult<crate::autostart::AutostartStatus> {
+    match crate::autostart::status() {
+        Ok(info) => ok("", info),
+        Err(error) => failed(
+            &format!("{error:#}"),
+            crate::autostart::AutostartStatus {
+                supported: crate::autostart::supported(),
+                enabled: false,
+            },
+        ),
+    }
+}
+
+#[tauri::command]
+pub fn claude_mom_set_autostart(enabled: bool) -> CommandResult<crate::autostart::AutostartStatus> {
+    match crate::autostart::set_enabled(enabled) {
+        Ok(info) => ok(
+            if info.enabled { "已开启开机自动启动（登录系统后静默驻留托盘）。" } else { "已关闭开机自动启动。" },
+            info,
+        ),
+        Err(error) => failed(
+            &format!("{error:#}"),
+            crate::autostart::status().unwrap_or(crate::autostart::AutostartStatus {
+                supported: crate::autostart::supported(),
+                enabled: false,
+            }),
+        ),
     }
 }
 
