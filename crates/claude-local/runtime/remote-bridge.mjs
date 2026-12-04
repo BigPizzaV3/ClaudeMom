@@ -16,6 +16,13 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const REMOTE_UI_PATH = path.join(HERE, "remote-ui.html");
+let cachedRemoteUiHtml = null;
+let cachedRemoteUiMtime = 0;
+const FAVICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="16" fill="#d97757"/><path d="M32 14v36M14 32h36M19 19l26 26M45 19L19 45" stroke="#fff" stroke-width="5" stroke-linecap="round"/></svg>`;
 
 const MAX_BODY_BYTES = 8 * 1024 * 1024;
 // Claude CLI 的 work/poll 超时是 10s，这里必须短于 10s（6s），否则客户端会误判超时并进入重连退避。
@@ -70,7 +77,11 @@ function parseCookies(header) {
     if (idx <= 0) continue;
     const key = part.slice(0, idx).trim();
     const val = part.slice(idx + 1).trim();
-    if (key) map.set(key, decodeURIComponent(val));
+    if (key) {
+      let decoded = val;
+      try { decoded = decodeURIComponent(val); } catch {}
+      map.set(key, decoded);
+    }
   }
   return map;
 }
@@ -79,21 +90,40 @@ function readRawBody(req) {
   return new Promise((resolve) => {
     const chunks = [];
     let size = 0;
+    let tooLarge = false;
     let done = false;
     const finish = () => {
       if (done) return;
       done = true;
-      resolve(Buffer.concat(chunks));
+      const buf = Buffer.concat(chunks);
+      buf.tooLarge = tooLarge;
+      resolve(buf);
     };
     req.on("data", (chunk) => {
-      if (size < MAX_BODY_BYTES) {
-        chunks.push(chunk);
-        size += chunk.length;
+      if (size + chunk.length > MAX_BODY_BYTES) {
+        tooLarge = true;
+        return;
       }
+      chunks.push(chunk);
+      size += chunk.length;
     });
     req.on("end", finish);
     req.on("error", finish);
   });
+}
+
+function withBody(req, res, fn) {
+  readRawBody(req)
+    .then((raw) => {
+      if (raw.tooLarge) {
+        if (!res.headersSent) sendJson(res, { error: "body_too_large" }, 413);
+        return;
+      }
+      return fn(raw);
+    })
+    .catch((err) => {
+      if (!res.headersSent) sendJson(res, { error: err?.message || "internal_error" }, 500);
+    });
 }
 
 function parseJson(buffer) {
@@ -276,680 +306,42 @@ function detectLanIp() {
   return "127.0.0.1";
 }
 
+export function rewriteSystemModelHint(system, modelId, displayName = "") {
+  if (!system || !modelId) return system;
+  const label = String(displayName || modelId).trim();
+  const rewriteText = (text) => {
+    if (typeof text !== "string" || (!text.includes("powered by the model named") && !text.includes("exact model ID is"))) {
+      return text;
+    }
+    return text
+      .replace(
+        /You are powered by the model named [^\n]+?\.(?=\s|$)/g,
+        () => `You are powered by the model named ${label}.`,
+      )
+      .replace(
+        /The exact model ID is [^\n]+?\.(?=\s|$)/g,
+        () => `The exact model ID is ${modelId}.`,
+      );
+  };
+  if (typeof system === "string") return rewriteText(system);
+  if (Array.isArray(system)) {
+    return system.map((block) => {
+      if (block && typeof block === "object" && typeof block.text === "string") {
+        const nextText = rewriteText(block.text);
+        if (nextText !== block.text) return { ...block, text: nextText };
+      }
+      return block;
+    });
+  }
+  return system;
+}
+
 function mobilePwaHtml() {
-  return `<!doctype html>
-<html lang="zh-CN">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover">
-<meta name="apple-mobile-web-app-capable" content="yes">
-<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-<meta name="theme-color" content="#141413">
-<link rel="manifest" href="/manifest.webmanifest">
-<title>ClaudeMom Remote</title>
-<style>
-:root{color-scheme:dark light;--bg:#141413;--card:#1f1e1c;--elev:#282724;--line:#33312d;--fg:#f4f1ea;--muted:#a39d93;--accent:#d97757;--ok:#3fb950;--warn:#e3b341;--err:#f85149}
-@media(prefers-color-scheme:light){:root{--bg:#faf9f5;--card:#ffffff;--elev:#f3f1eb;--line:#e5e2da;--fg:#1f1e1d;--muted:#6e6a63}}
-*{box-sizing:border-box}html,body{margin:0;height:100%;background:var(--bg);color:var(--fg);font:15px/1.55 -apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI",Roboto,sans-serif}
-body{display:flex;flex-direction:column;padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom)}
-header{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 14px;border-bottom:1px solid var(--line);background:var(--card);flex-shrink:0}
-header h1{margin:0;font-size:15px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.title-btn{background:transparent;border:0;color:inherit;padding:2px 6px;border-radius:8px;text-align:left;min-width:0;cursor:pointer;font-weight:600;font-size:15px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.title-btn:hover{background:var(--elev)}
-.badge{font-size:12px;padding:2px 9px;border-radius:99px;background:var(--line);color:var(--fg);flex-shrink:0;white-space:nowrap}
-.badge.ok{background:color-mix(in srgb,var(--ok) 20%,transparent);color:var(--ok)}
-.badge.warn{background:color-mix(in srgb,var(--warn) 22%,transparent);color:var(--warn)}
-.badge.err{background:color-mix(in srgb,var(--err) 22%,transparent);color:var(--err)}
-.pill{font-size:11px;padding:1px 7px;border-radius:6px;background:var(--elev);color:var(--muted);border:1px solid var(--line);max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-main{flex:1;overflow:auto;padding:14px 16px;display:flex;flex-direction:column;gap:12px;max-width:960px;width:100%;margin:0 auto}
-.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px}
-.row{display:flex;gap:8px;align-items:center;justify-content:space-between;flex-wrap:wrap}
-.row-nowrap{display:flex;gap:8px;align-items:center;min-width:0}
-.item-card{padding:11px 12px;border:1px solid var(--line);border-radius:11px;display:flex;gap:10px;align-items:center;justify-content:space-between;background:var(--bg);transition:border-color .15s}
-.item-card.clickable{cursor:pointer}
-.item-card.clickable:hover{border-color:var(--accent)}
-button{border:0;border-radius:10px;padding:8px 13px;font:inherit;font-size:14px;font-weight:600;cursor:pointer;background:var(--accent);color:#fff;flex-shrink:0}
-button:disabled{opacity:.45;cursor:not-allowed}
-button.ghost{background:transparent;color:var(--fg);border:1px solid var(--line)}
-button.ghost:hover:not(:disabled){background:var(--elev)}
-button.ok{background:var(--ok);color:#0b1a0e}
-button.err{background:var(--err);color:#fff}
-button.sm{padding:5px 9px;font-size:12px;border-radius:8px}
-input,textarea,select{width:100%;border:1px solid var(--line);border-radius:10px;padding:9px 11px;font:inherit;font-size:14px;background:var(--bg);color:var(--fg)}
-select.compact{width:auto;max-width:260px;padding:5px 9px;font-size:12px;border-radius:8px;background:var(--elev)}
-.toast{position:fixed;left:50%;bottom:84px;transform:translateX(-50%);background:var(--card);border:1px solid var(--line);color:var(--fg);padding:8px 14px;border-radius:10px;font-size:13px;box-shadow:0 6px 24px rgba(0,0,0,.35);z-index:99;max-width:90vw}
-.toast.err{border-color:var(--err);color:var(--err)}
-.msg{padding:10px 13px;border-radius:13px;word-break:break-word;max-width:92%;line-height:1.55}
-.msg.user{align-self:flex-end;background:var(--accent);color:#fff;white-space:pre-wrap}
-.msg.assistant{align-self:flex-start;background:var(--card);border:1px solid var(--line)}
-.msg.error{align-self:flex-start;background:color-mix(in srgb,var(--err) 12%,var(--card));border:1px solid color-mix(in srgb,var(--err) 45%,var(--line));color:var(--err);white-space:pre-wrap}
-.msg.system{align-self:center;font-size:12px;color:var(--muted);padding:4px 10px;background:var(--elev);border-radius:99px}
-.msg pre{margin:8px 0;padding:10px;border-radius:8px;background:var(--bg);border:1px solid var(--line);overflow:auto;font-size:12.5px;line-height:1.45}
-.msg code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:.9em;background:var(--elev);padding:1px 4px;border-radius:4px}
-.msg pre code{background:transparent;padding:0;font-size:inherit}
-.tool-box{margin-top:8px;border:1px solid var(--line);border-radius:9px;background:var(--bg);padding:6px 10px;font-size:12.5px}
-.tool-box summary{cursor:pointer;color:var(--muted);font-weight:500}
-.tool-box pre{margin:6px 0 2px;font-size:12px;max-height:200px}
-.perm{border:1.5px solid var(--warn);background:color-mix(in srgb,var(--warn) 10%,var(--card));border-radius:14px;padding:12px;display:flex;flex-direction:column;gap:8px}
-.perm pre{margin:0;padding:8px;border-radius:8px;background:var(--bg);overflow:auto;font-size:12px;max-height:180px}
-.composer-wrap{border-top:1px solid var(--line);background:var(--card);flex-shrink:0}
-.composer-inner{max-width:960px;margin:0 auto;padding:8px 14px 10px;display:flex;flex-direction:column;gap:8px}
-.toolbar{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
-.composer{display:flex;gap:8px;align-items:flex-end}
-.composer textarea{resize:none;min-height:40px;max-height:140px;line-height:1.45}
-.muted{color:var(--muted);font-size:12.5px}
-.meta{display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-top:3px}
-.hidden{display:none!important}
-</style>
-</head>
-<body>
-<header>
-  <div class="row-nowrap" style="flex:1">
-    <button id="backBtn" class="ghost sm hidden">返回</button>
-    <h1 id="pageTitle">ClaudeMom 遥控</h1>
-    <button id="renameTitleBtn" class="title-btn hidden" title="点击重命名会话"></button>
-  </div>
-  <span id="connBadge" class="badge">未连接</span>
-</header>
-
-<main id="pairView" class="hidden">
-  <div class="card">
-    <h2 style="margin:0 0 6px;font-size:16px">配对这台设备</h2>
-    <p class="muted" style="margin:0 0 12px">扫描电脑上的配对二维码，或输入配对码 / Token 连接本地 Claude Desktop。</p>
-    <input id="pairInput" placeholder="输入配对码或 Token" autocomplete="off">
-    <div style="height:10px"></div>
-    <button id="pairBtn" style="width:100%">连接</button>
-    <p id="pairErr" class="muted" style="color:var(--err);margin:8px 0 0"></p>
-  </div>
-</main>
-
-<main id="homeView" class="hidden">
-  <div class="card">
-    <div class="row" style="margin-bottom:10px">
-      <strong>新建会话默认配置</strong>
-      <button id="refreshBtn" class="ghost sm">刷新</button>
-    </div>
-    <div class="toolbar">
-      <label class="muted">模型</label>
-      <select id="homeModelSelect" class="compact"></select>
-      <label class="muted">权限</label>
-      <select id="homeModeSelect" class="compact">
-        <option value="default">默认询问</option>
-        <option value="acceptEdits">自动允许编辑</option>
-        <option value="plan">仅规划</option>
-      </select>
-    </div>
-  </div>
-  <div class="card">
-    <div class="row">
-      <strong>在线电脑 / 工作目录</strong>
-      <span id="envCount" class="muted"></span>
-    </div>
-    <div id="envList" style="margin-top:10px;display:flex;flex-direction:column;gap:8px"></div>
-  </div>
-  <div class="card">
-    <div class="row">
-      <strong>远程会话</strong>
-      <span id="sessCount" class="muted"></span>
-    </div>
-    <div id="sessionList" style="margin-top:10px;display:flex;flex-direction:column;gap:8px"></div>
-  </div>
-</main>
-
-<main id="chatView" class="hidden">
-  <div id="permArea" style="display:flex;flex-direction:column;gap:8px"></div>
-  <div id="msgList" style="display:flex;flex-direction:column;gap:10px"></div>
-</main>
-
-<div id="composerBar" class="composer-wrap hidden">
-  <div class="composer-inner">
-    <div class="toolbar">
-      <select id="chatModelSelect" class="compact" title="切换当前会话模型"></select>
-      <select id="chatModeSelect" class="compact" title="切换当前会话权限模式">
-        <option value="default">默认询问</option>
-        <option value="acceptEdits">自动允许编辑</option>
-        <option value="plan">仅规划</option>
-      </select>
-      <span id="chatWorkerHint" class="muted"></span>
-    </div>
-    <div class="composer">
-      <textarea id="promptInput" rows="1" placeholder="发指令给电脑上的 Claude（Enter 发送，Shift+Enter 换行）..."></textarea>
-      <button id="sendBtn">发送</button>
-      <button id="stopBtn" class="ghost">停止</button>
-    </div>
-  </div>
-</div>
-
-<div id="toast" class="toast hidden"></div>
-
-<script>
-(() => {
-  const $ = (id) => document.getElementById(id);
-  let activeSession = null;
-  let activeSessionData = null;
-  let es = null;
-  let esRetryTimer = null;
-  let catalog = { defaultModel: "", models: [] };
-  let envMap = new Map();
-  let toastTimer = null;
-
-  function showToast(msg, isErr = false) {
-    const el = $("toast");
-    el.textContent = msg;
-    el.className = "toast" + (isErr ? " err" : "");
-    clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => el.classList.add("hidden"), 3200);
-  }
-
-  function modelLabel(id) {
-    if (!id) return "";
-    const hit = (catalog.models || []).find((m) => m.id === id);
-    return hit ? hit.name : id;
-  }
-
-  function populateModelSelect(sel, selectedId) {
-    const list = catalog.models || [];
-    sel.innerHTML = "";
-    const seen = new Set();
-    const addOpt = (id, label) => {
-      if (!id || seen.has(id)) return;
-      seen.add(id);
-      const opt = document.createElement("option");
-      opt.value = id;
-      opt.textContent = label || id;
-      sel.appendChild(opt);
-    };
-    if (!list.length) {
-      addOpt(selectedId || "default", selectedId || "默认模型");
-    } else {
-      for (const m of list) addOpt(m.id, m.name || m.id);
-      if (selectedId && !seen.has(selectedId)) addOpt(selectedId, selectedId);
-    }
-    if (selectedId && seen.has(selectedId)) sel.value = selectedId;
-    else if (catalog.defaultModel && seen.has(catalog.defaultModel)) sel.value = catalog.defaultModel;
-  }
-
-  function escapeHtml(s) {
-    return String(s || "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
-  }
-
-  function renderRichText(container, text) {
-    const src = String(text || "");
-    const parts = src.split(/(\`\`\`[\\s\\S]*?\`\`\`)/g);
-    for (const part of parts) {
-      if (!part) continue;
-      if (part.startsWith("\`\`\`") && part.endsWith("\`\`\`")) {
-        const inner = part.slice(3, -3).replace(/^[A-Za-z0-9_-]*\\n/, "");
-        const pre = document.createElement("pre");
-        const code = document.createElement("code");
-        code.textContent = inner;
-        pre.appendChild(code);
-        container.appendChild(pre);
-      } else {
-        const span = document.createElement("div");
-        span.style.whiteSpace = "pre-wrap";
-        span.innerHTML = escapeHtml(part)
-          .replace(/\`([^\`\\n]+)\`/g, "<code>$1</code>")
-          .replace(/\\*\\*([^*\\n]+)\\*\\*/g, "<strong>$1</strong>");
-        container.appendChild(span);
-      }
-    }
-  }
-
-  function formatTime(iso) {
-    if (!iso) return "";
-    const d = new Date(iso);
-    if (Number.isNaN(d.getTime())) return "";
-    const diff = Math.max(0, Math.floor((Date.now() - d.getTime()) / 1000));
-    if (diff < 60) return "刚刚";
-    if (diff < 3600) return Math.floor(diff / 60) + " 分钟前";
-    if (diff < 86400) return Math.floor(diff / 3600) + " 小时前";
-    return (d.getMonth() + 1) + "/" + d.getDate() + " " + String(d.getHours()).padStart(2, "0") + ":" + String(d.getMinutes()).padStart(2, "0");
-  }
-
-  function shortDir(dir) {
-    if (!dir || dir === "no-folder") return "无目录";
-    const parts = String(dir).split("/").filter(Boolean);
-    return parts.length ? parts[parts.length - 1] : dir;
-  }
-
-  async function api(path, opts = {}) {
-    const res = await fetch(path, {
-      credentials: "same-origin",
-      headers: { "content-type": "application/json", ...(opts.headers || {}) },
-      ...opts,
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      const err = new Error(data.error || ("HTTP " + res.status));
-      err.status = res.status;
-      throw err;
-    }
-    return data;
-  }
-
-  function show(view) {
-    $("pairView").classList.toggle("hidden", view !== "pair");
-    $("homeView").classList.toggle("hidden", view !== "home");
-    $("chatView").classList.toggle("hidden", view !== "chat");
-    $("composerBar").classList.toggle("hidden", view !== "chat");
-    $("backBtn").classList.toggle("hidden", view !== "chat");
-    $("pageTitle").classList.toggle("hidden", view === "chat");
-    $("renameTitleBtn").classList.toggle("hidden", view !== "chat");
-  }
-
-  function closeStream() {
-    clearTimeout(esRetryTimer);
-    esRetryTimer = null;
-    if (es) { es.close(); es = null; }
-  }
-
-  async function tryAutoPair() {
-    const hash = new URLSearchParams(location.hash.replace(/^#/, ""));
-    const code = hash.get("pair") || hash.get("token");
-    if (code) {
-      history.replaceState(null, "", location.pathname);
-      await api("/api/remote/pair", { method: "POST", body: JSON.stringify({ code }) });
-    }
-  }
-
-  async function loadHome() {
-    try {
-      const data = await api("/api/remote/overview");
-      show("home");
-      $("pageTitle").textContent = "ClaudeMom 遥控";
-      catalog = {
-        defaultModel: data.defaultModel || "",
-        models: Array.isArray(data.models) ? data.models : [],
-      };
-      const prevHomeModel = $("homeModelSelect").value;
-      populateModelSelect($("homeModelSelect"), prevHomeModel || catalog.defaultModel);
-
-      envMap = new Map((data.environments || []).map((e) => [e.id, e]));
-      const online = (data.environments || []).filter((e) => e.online);
-      $("connBadge").textContent = online.length ? (online.length + " 个工作区在线") : "等待 Desktop";
-      $("connBadge").className = "badge " + (online.length ? "ok" : "warn");
-      $("envCount").textContent = (data.environments || []).length + " 个";
-
-      const envEl = $("envList");
-      envEl.innerHTML = "";
-      if (!data.environments.length) {
-        envEl.innerHTML = '<div class="muted">还没有已注册的 Claude Desktop 环境。请在电脑上打开 Claude Desktop 的 Remote Control。</div>';
-      }
-      for (const env of data.environments) {
-        const div = document.createElement("div");
-        div.className = "item-card";
-        const info = document.createElement("div");
-        info.style.cssText = "min-width:0;flex:1";
-        const titleEl = document.createElement("div");
-        titleEl.style.fontWeight = "600";
-        titleEl.textContent = shortDir(env.directory) + (env.branch ? (" (" + env.branch + ")") : "");
-        const subEl = document.createElement("div");
-        subEl.className = "muted";
-        subEl.style.cssText = "word-break:break-all";
-        subEl.textContent = (env.directory || "默认目录") + " · " + (env.machineName || env.id) + (env.online ? " · 在线" : " · 离线");
-        info.append(titleEl, subEl);
-        const btn = document.createElement("button");
-        btn.textContent = "新建会话";
-        btn.onclick = async () => {
-          btn.disabled = true;
-          try {
-            const selectedModel = $("homeModelSelect").value || undefined;
-            const selectedMode = $("homeModeSelect").value || "default";
-            const created = await api("/api/remote/sessions", {
-              method: "POST",
-              body: JSON.stringify({
-                environmentId: env.id,
-                title: shortDir(env.directory) + " 远程任务",
-                model: selectedModel,
-                permissionMode: selectedMode,
-              }),
-            });
-            await openSession(created.session.id);
-          } catch (err) {
-            showToast("创建失败：" + (err.message || err), true);
-          } finally {
-            btn.disabled = false;
-          }
-        };
-        div.append(info, btn);
-        envEl.appendChild(div);
-      }
-
-      const sessEl = $("sessionList");
-      sessEl.innerHTML = "";
-      $("sessCount").textContent = (data.sessions || []).length + " 条";
-      if (!data.sessions.length) {
-        sessEl.innerHTML = '<div class="muted">暂无会话，点上方工作区的「新建会话」开始，或在电脑端开启某会话的 Remote Control。</div>';
-      }
-      for (const s of data.sessions) {
-        const div = document.createElement("div");
-        div.className = "item-card clickable";
-        const info = document.createElement("div");
-        info.style.cssText = "min-width:0;flex:1";
-        const titleEl = document.createElement("div");
-        titleEl.style.fontWeight = "600";
-        titleEl.textContent = s.title || s.id;
-        const meta = document.createElement("div");
-        meta.className = "meta";
-        const dirText = s.directory || envMap.get(s.environment_id)?.directory || "";
-        if (dirText) {
-          const p = document.createElement("span");
-          p.className = "pill";
-          p.textContent = shortDir(dirText);
-          meta.appendChild(p);
-        }
-        if (s.model) {
-          const m = document.createElement("span");
-          m.className = "pill";
-          m.textContent = modelLabel(s.model);
-          meta.appendChild(m);
-        }
-        const t = document.createElement("span");
-        t.className = "muted";
-        t.textContent = (s.messageCount ? (s.messageCount + " 条消息 · ") : "") + formatTime(s.updated_at);
-        meta.appendChild(t);
-        info.append(titleEl, meta);
-
-        const right = document.createElement("div");
-        right.className = "row-nowrap";
-        const b = document.createElement("span");
-        if (s.pendingPermissions > 0) {
-          b.className = "badge warn";
-          b.textContent = "待审批 " + s.pendingPermissions;
-        } else if (s.status === "running") {
-          b.className = "badge ok";
-          b.textContent = "运行中";
-        } else if (s.workerConnected) {
-          b.className = "badge ok";
-          b.textContent = "已连接";
-        } else {
-          b.className = "badge";
-          b.textContent = "待唤醒";
-        }
-        const delBtn = document.createElement("button");
-        delBtn.className = "ghost sm";
-        delBtn.textContent = "删除";
-        delBtn.onclick = async (ev) => {
-          ev.stopPropagation();
-          try {
-            await api("/api/remote/sessions/" + encodeURIComponent(s.id), { method: "DELETE" });
-            showToast("已删除会话");
-            await loadHome();
-          } catch (err) {
-            showToast("删除失败：" + (err.message || err), true);
-          }
-        };
-        right.append(b, delBtn);
-        div.append(info, right);
-        div.onclick = () => openSession(s.id);
-        sessEl.appendChild(div);
-      }
-    } catch (e) {
-      show("pair");
-      $("connBadge").textContent = "需配对";
-      $("connBadge").className = "badge";
-      if (e && e.status !== 401) {
-        $("pairErr").textContent = "加载失败：" + (e.message || e);
-      }
-    }
-  }
-
-  function renderSession(s) {
-    activeSessionData = s;
-    $("renameTitleBtn").textContent = s.title || s.id;
-    if (s.pendingPermissions && s.pendingPermissions.length) {
-      $("connBadge").textContent = "待审批 " + s.pendingPermissions.length;
-      $("connBadge").className = "badge warn";
-    } else if (s.status === "running") {
-      $("connBadge").textContent = "运行中";
-      $("connBadge").className = "badge ok";
-    } else if (s.workerConnected) {
-      $("connBadge").textContent = "Desktop 已连接";
-      $("connBadge").className = "badge ok";
-    } else {
-      $("connBadge").textContent = "待唤醒";
-      $("connBadge").className = "badge";
-    }
-
-    populateModelSelect($("chatModelSelect"), s.model || catalog.defaultModel);
-    if (s.permissionMode && ["default", "acceptEdits", "plan"].includes(s.permissionMode)) {
-      $("chatModeSelect").value = s.permissionMode;
-    }
-    const dir = s.directory || envMap.get(s.environment_id)?.directory || "";
-    $("chatWorkerHint").textContent = (dir ? (shortDir(dir) + " · ") : "") + (s.workerConnected ? "已附着 Desktop" : "发消息将自动唤醒 Desktop");
-    $("stopBtn").disabled = s.status !== "running";
-
-    const permArea = $("permArea");
-    permArea.innerHTML = "";
-    for (const p of (s.pendingPermissions || [])) {
-      const box = document.createElement("div");
-      box.className = "perm";
-      const header = document.createElement("strong");
-      header.textContent = "权限审批：" + p.toolName;
-      const desc = document.createElement("div");
-      desc.className = "muted";
-      desc.textContent = p.description || "";
-      const pre = document.createElement("pre");
-      pre.textContent = p.rawCommand || JSON.stringify(p.input || {}, null, 2);
-      const actions = document.createElement("div");
-      actions.className = "row";
-      const allowBtn = document.createElement("button");
-      allowBtn.className = "ok";
-      allowBtn.textContent = "允许执行";
-      allowBtn.onclick = () => decidePerm(s.id, p.requestId, "allow", p.input);
-      const denyBtn = document.createElement("button");
-      denyBtn.className = "err";
-      denyBtn.textContent = "拒绝";
-      denyBtn.onclick = () => decidePerm(s.id, p.requestId, "deny");
-      actions.append(allowBtn, denyBtn);
-      box.append(header, desc, pre, actions);
-      permArea.appendChild(box);
-    }
-
-    const chatEl = $("chatView");
-    const nearBottom = chatEl.scrollHeight - chatEl.scrollTop - chatEl.clientHeight < 120;
-    const msgList = $("msgList");
-    msgList.innerHTML = "";
-    let rendered = 0;
-    for (const item of (s.timeline || [])) {
-      if (item.kind === "user") {
-        if (!item.text) continue;
-        const div = document.createElement("div");
-        div.className = "msg user";
-        div.textContent = item.text;
-        msgList.appendChild(div);
-        rendered++;
-      } else if (item.kind === "assistant") {
-        if (!item.text && !(item.tools && item.tools.length)) continue;
-        const div = document.createElement("div");
-        div.className = "msg assistant";
-        if (item.text) renderRichText(div, item.text);
-        if (item.tools && item.tools.length) {
-          for (const t of item.tools) {
-            const det = document.createElement("details");
-            det.className = "tool-box";
-            const sum = document.createElement("summary");
-            const cmd = t.input && typeof t.input.command === "string" ? (" · " + t.input.command.slice(0, 60)) : "";
-            sum.textContent = "调用工具：" + (t.name || "tool") + cmd;
-            const pre = document.createElement("pre");
-            pre.textContent = JSON.stringify(t.input || {}, null, 2);
-            det.append(sum, pre);
-            div.appendChild(det);
-          }
-        }
-        msgList.appendChild(div);
-        rendered++;
-      } else if (item.kind === "result") {
-        if (!item.text) continue;
-        const div = document.createElement("div");
-        div.className = item.isError ? "msg error" : "msg assistant";
-        if (item.isError) div.textContent = item.text;
-        else renderRichText(div, item.text);
-        msgList.appendChild(div);
-        rendered++;
-      } else if (item.kind === "system" && item.text) {
-        const div = document.createElement("div");
-        div.className = "msg system";
-        div.textContent = item.text;
-        msgList.appendChild(div);
-        rendered++;
-      }
-    }
-    if (!rendered) {
-      const hint = document.createElement("div");
-      hint.className = "msg system";
-      hint.textContent = s.workerConnected
-        ? "已连接电脑上的 Claude Desktop，直接在下方发消息即可开始。"
-        : "会话已就绪，发一条消息会自动唤醒电脑上的 Claude Desktop。";
-      msgList.appendChild(hint);
-    }
-    if (nearBottom) chatEl.scrollTop = chatEl.scrollHeight;
-  }
-
-  async function decidePerm(sessionId, requestId, behavior, updatedInput) {
-    try {
-      await api("/api/remote/sessions/" + encodeURIComponent(sessionId) + "/permissions/" + encodeURIComponent(requestId), {
-        method: "POST",
-        body: JSON.stringify({ behavior, updatedInput }),
-      });
-    } catch (err) {
-      showToast("审批提交失败：" + (err.message || err), true);
-    }
-  }
-
-  function connectSessionStream(id) {
-    closeStream();
-    es = new EventSource("/api/remote/sessions/" + encodeURIComponent(id) + "/stream");
-    es.addEventListener("snapshot", (ev) => {
-      try { renderSession(JSON.parse(ev.data)); } catch {}
-    });
-    es.onerror = () => {
-      if (activeSession !== id) return;
-      closeStream();
-      esRetryTimer = setTimeout(() => {
-        if (activeSession === id) connectSessionStream(id);
-      }, 2500);
-    };
-  }
-
-  async function openSession(id) {
-    closeStream();
-    activeSession = id;
-    show("chat");
-    try {
-      const data = await api("/api/remote/sessions/" + encodeURIComponent(id));
-      renderSession(data.session);
-      connectSessionStream(id);
-      $("promptInput").focus();
-    } catch (err) {
-      showToast("打开会话失败：" + (err.message || err), true);
-      activeSession = null;
-      await loadHome();
-    }
-  }
-
-  async function sendPrompt() {
-    const input = $("promptInput");
-    const text = input.value.trim();
-    if (!text || !activeSession) return;
-    input.value = "";
-    input.style.height = "auto";
-    try {
-      await api("/api/remote/sessions/" + encodeURIComponent(activeSession) + "/messages", {
-        method: "POST",
-        body: JSON.stringify({ text }),
-      });
-    } catch (err) {
-      input.value = text;
-      showToast("发送失败：" + (err.message || err), true);
-    }
-  }
-
-  $("backBtn").onclick = () => {
-    closeStream();
-    activeSession = null;
-    activeSessionData = null;
-    loadHome();
-  };
-  $("refreshBtn").onclick = loadHome;
-  $("pairBtn").onclick = async () => {
-    $("pairErr").textContent = "";
-    try {
-      await api("/api/remote/pair", { method: "POST", body: JSON.stringify({ code: $("pairInput").value.trim() }) });
-      await loadHome();
-    } catch (e) {
-      $("pairErr").textContent = "配对失败：" + e.message;
-    }
-  };
-  $("sendBtn").onclick = sendPrompt;
-  $("promptInput").addEventListener("keydown", (ev) => {
-    if (ev.key === "Enter" && !ev.shiftKey && !ev.isComposing) {
-      ev.preventDefault();
-      sendPrompt();
-    }
-  });
-  $("promptInput").addEventListener("input", () => {
-    const el = $("promptInput");
-    el.style.height = "auto";
-    el.style.height = Math.min(el.scrollHeight, 140) + "px";
-  });
-  $("stopBtn").onclick = async () => {
-    if (!activeSession) return;
-    try {
-      await api("/api/remote/sessions/" + encodeURIComponent(activeSession) + "/interrupt", { method: "POST", body: "{}" });
-      showToast("已发送停止指令");
-    } catch (err) {
-      showToast("停止失败：" + (err.message || err), true);
-    }
-  };
-  $("chatModelSelect").onchange = async () => {
-    if (!activeSession) return;
-    const model = $("chatModelSelect").value;
-    try {
-      await api("/api/remote/sessions/" + encodeURIComponent(activeSession) + "/model", {
-        method: "POST",
-        body: JSON.stringify({ model }),
-      });
-      showToast("已切换模型：" + modelLabel(model));
-    } catch (err) {
-      showToast("切换模型失败：" + (err.message || err), true);
-    }
-  };
-  $("chatModeSelect").onchange = async () => {
-    if (!activeSession) return;
-    const mode = $("chatModeSelect").value;
-    try {
-      await api("/api/remote/sessions/" + encodeURIComponent(activeSession) + "/mode", {
-        method: "POST",
-        body: JSON.stringify({ mode }),
-      });
-      showToast("已切换权限模式");
-    } catch (err) {
-      showToast("切换模式失败：" + (err.message || err), true);
-    }
-  };
-  $("renameTitleBtn").onclick = async () => {
-    if (!activeSession) return;
-    const cur = activeSessionData?.title || "";
-    const next = prompt("重命名会话", cur);
-    if (!next || !next.trim() || next.trim() === cur) return;
-    try {
-      await api("/api/remote/sessions/" + encodeURIComponent(activeSession) + "/title", {
-        method: "POST",
-        body: JSON.stringify({ title: next.trim() }),
-      });
-      showToast("已重命名");
-    } catch (err) {
-      showToast("重命名失败：" + (err.message || err), true);
-    }
-  };
-
-  tryAutoPair().catch(() => {}).finally(loadHome);
-})();
-</script>
-</body>
-</html>`;
+  const mtime = fs.statSync(REMOTE_UI_PATH).mtimeMs;
+  if (cachedRemoteUiHtml !== null && cachedRemoteUiMtime === mtime) return cachedRemoteUiHtml;
+  cachedRemoteUiHtml = fs.readFileSync(REMOTE_UI_PATH, "utf8");
+  cachedRemoteUiMtime = mtime;
+  return cachedRemoteUiHtml;
 }
 
 /**
@@ -1130,6 +522,14 @@ export function createRemoteBridge({
   function sessionSummary(s, { useCsePrefix = false } = {}) {
     const outId = useCsePrefix ? toCseId(s.id) : s.id;
     const messageCount = s.timeline.filter((t) => t.kind === "user" || t.kind === "assistant" || (t.kind === "result" && t.text)).length;
+    let lastPreview = "";
+    for (let i = s.timeline.length - 1; i >= 0; i -= 1) {
+      const item = s.timeline[i];
+      if ((item.kind === "assistant" || item.kind === "user" || item.kind === "result") && item.text) {
+        lastPreview = String(item.text).replace(/\s+/g, " ").trim().slice(0, 80);
+        break;
+      }
+    }
     return {
       id: outId,
       session_id: outId,
@@ -1140,6 +540,7 @@ export function createRemoteBridge({
       permissionMode: s.permissionMode || "default",
       workerConnected: s.workerStreams.size > 0,
       messageCount,
+      lastPreview,
       session_status: s.status,
       status: s.status,
       lifecycle_status: s.status,
@@ -1426,10 +827,19 @@ export function createRemoteBridge({
       const sid = cliSessionIndex.get(cliSessionId);
       if (sid) {
         const s = sessions.get(sid);
-        if (s?.modelOverride) return s.modelOverride;
+        return s?.modelOverride || "";
+      }
+      // 尚未绑定 cliSessionId：若当前恰好只有一个运行中的未绑定远程会话，自动完成绑定，保证后续多会话并行不串模型。
+      if (UUID_RE.test(cliSessionId)) {
+        const unbound = [...sessions.values()].filter((s) => s.status === "running" && s.workerStreams.size > 0 && !s.cliSessionId);
+        if (unbound.length === 1) {
+          bindCliSession(unbound[0], cliSessionId);
+          scheduleSave();
+          return unbound[0].modelOverride || "";
+        }
       }
     }
-    // 兜底：若刚发起远程会话且首条 /v1/messages 抢在 init 上报前到达，匹配唯一活跃中的带覆盖远程会话
+    // 兜底：无 cliSessionId 或抢在绑定前到达时，仅在全局唯一活跃远程会话带覆盖时生效。
     const active = [...sessions.values()].filter((s) => s.status === "running" && s.workerStreams.size > 0 && s.modelOverride);
     if (active.length === 1) return active[0].modelOverride;
     return "";
@@ -1519,7 +929,8 @@ export function createRemoteBridge({
     for (const raw of list) {
       session.workerEvents.push(raw);
       const rawPayload = raw?.payload && typeof raw.payload === "object" ? raw.payload : raw;
-      if (rawPayload?.session_id) bindCliSession(session, rawPayload.session_id);
+      const candidateCliId = rawPayload?.session_id || raw?.session_id || rawPayload?.message?.session_id;
+      if (candidateCliId) bindCliSession(session, candidateCliId);
       const item = extractWorkerItem(raw);
       if (!item) continue;
       if (item.kind === "init") {
@@ -1589,7 +1000,7 @@ export function createRemoteBridge({
 
     // 1. 环境注册与生命周期：/v1/environments/bridge*
     if (method === "POST" && p === "/v1/environments/bridge") {
-      readRawBody(req).then((raw) => {
+      withBody(req, res, (raw) => {
         const body = parseJson(raw);
         const env = ensureEnvironment(body.environment_id, body);
         sendJson(res, { environment_id: env.id, environment_secret: env.secret });
@@ -1612,7 +1023,7 @@ export function createRemoteBridge({
 
     const envOffline = p.match(/^\/v1\/environments\/bridge\/([A-Za-z0-9_-]{1,256})\/offline$/);
     if (envOffline && method === "POST") {
-      readRawBody(req).then(() => {
+      withBody(req, res, () => {
         const env = environments.get(envOffline[1]);
         if (env) {
           env.online = false;
@@ -1666,7 +1077,7 @@ export function createRemoteBridge({
 
     const envWorkAction = p.match(/^\/v1\/environments\/([A-Za-z0-9_-]{1,256})\/work\/([A-Za-z0-9_-]{1,256})\/(ack|heartbeat|stop)$/);
     if (envWorkAction && method === "POST") {
-      readRawBody(req).then(() => {
+      withBody(req, res, () => {
         const env = environments.get(envWorkAction[1]);
         if (env) env.lastSeenAt = nowIso();
         sendJson(res, { ok: true });
@@ -1676,7 +1087,7 @@ export function createRemoteBridge({
 
     const envReconnect = p.match(/^\/v1\/environments\/([A-Za-z0-9_-]{1,256})\/bridge\/reconnect$/);
     if (envReconnect && method === "POST") {
-      readRawBody(req).then((raw) => {
+      withBody(req, res, (raw) => {
         const body = parseJson(raw);
         const env = environments.get(envReconnect[1]);
         if (env && typeof body.session_id === "string") {
@@ -1745,7 +1156,7 @@ export function createRemoteBridge({
     }
 
     if (method === "POST" && (p === "/v1/code/sessions" || p === "/v1/sessions")) {
-      readRawBody(req).then((raw) => {
+      withBody(req, res, (raw) => {
         const body = parseJson(raw);
         const isCodeSessions = p === "/v1/code/sessions";
         const cwd = body.config?.cwd || body.session_context?.cwd || body.cwd || "";
@@ -1784,7 +1195,7 @@ export function createRemoteBridge({
     }
 
     if ((method === "PUT" && sub === "") || (method === "POST" && (sub === "archive" || sub === "unarchive" || sub === "update"))) {
-      readRawBody(req).then((raw) => {
+      withBody(req, res, (raw) => {
         const s = findSession(sessionId) || createSession({ id: sessionId });
         const body = parseJson(raw);
         if (sub === "archive") s.status = "archived";
@@ -1807,7 +1218,7 @@ export function createRemoteBridge({
 
     // POST /v1/code/sessions/:id/bridge -> 返回 worker_jwt / expires_in / api_base_url / worker_epoch
     if (method === "POST" && sub === "bridge") {
-      readRawBody(req).then((raw) => {
+      withBody(req, res, (raw) => {
         const s = findSession(sessionId) || createSession({ id: sessionId });
         const body = parseJson(raw);
         if (Number.isSafeInteger(body.expected_epoch) && s.workerEpoch > 0 && body.expected_epoch !== s.workerEpoch) {
@@ -1831,7 +1242,7 @@ export function createRemoteBridge({
 
     // CCR v2 worker 注册 / 状态读写 / 心跳 / 事件上报
     if (method === "POST" && sub === "worker/register") {
-      readRawBody(req).then(() => {
+      withBody(req, res, () => {
         const s = findSession(sessionId) || createSession({ id: sessionId });
         s.workerEpoch += 1;
         s.updatedAt = nowIso();
@@ -1852,7 +1263,7 @@ export function createRemoteBridge({
     }
 
     if ((method === "POST" || method === "PUT") && sub === "worker") {
-      readRawBody(req).then((raw) => {
+      withBody(req, res, (raw) => {
         const s = findSession(sessionId) || createSession({ id: sessionId });
         const body = parseJson(raw);
         if (typeof body.worker_status === "string") s.status = body.worker_status;
@@ -1866,7 +1277,7 @@ export function createRemoteBridge({
     }
 
     if (method === "POST" && sub === "worker/heartbeat") {
-      readRawBody(req).then(() => {
+      withBody(req, res, () => {
         const s = findSession(sessionId) || createSession({ id: sessionId });
         s.updatedAt = nowIso();
         sendJson(res, { ok: true, worker_epoch: s.workerEpoch });
@@ -1881,7 +1292,7 @@ export function createRemoteBridge({
     }
 
     if (method === "POST" && (sub === "worker/events" || sub === "worker/event-batch")) {
-      readRawBody(req).then((raw) => {
+      withBody(req, res, (raw) => {
         const s = findSession(sessionId) || createSession({ id: sessionId });
         ingestWorkerEvents(s, parseJson(raw));
         sendJson(res, { ok: true, worker_epoch: s.workerEpoch });
@@ -1901,12 +1312,12 @@ export function createRemoteBridge({
       sub === "tool_hosts/refuse" ||
       sub === "client/presence"
     )) {
-      readRawBody(req).then(() => sendJson(res, { ok: true }));
+      withBody(req, res, () => sendJson(res, { ok: true }));
       return true;
     }
 
     if (method === "POST" && sub === "worker/agent-metadata-events/batch-get") {
-      readRawBody(req).then(() => sendJson(res, { events: [] }));
+      withBody(req, res, () => sendJson(res, { events: [] }));
       return true;
     }
 
@@ -1951,7 +1362,7 @@ export function createRemoteBridge({
         return true;
       }
       if (method === "POST") {
-        readRawBody(req).then((raw) => {
+        withBody(req, res, (raw) => {
           const body = parseJson(raw);
           const list = Array.isArray(body?.events) ? body.events : [body];
           for (const item of list) {
@@ -1977,14 +1388,19 @@ export function createRemoteBridge({
     if (method === "GET" && p === "/") {
       return sendHtml(res, mobilePwaHtml());
     }
+    if (method === "GET" && p === "/favicon.ico") {
+      const buf = Buffer.from(FAVICON_SVG, "utf8");
+      res.writeHead(200, { "content-type": "image/svg+xml; charset=utf-8", "content-length": buf.length, "cache-control": "public, max-age=86400" });
+      return res.end(buf);
+    }
     if (method === "GET" && p === "/manifest.webmanifest") {
       return sendJson(res, {
         name: "ClaudeMom Remote",
         short_name: "ClaudeMom",
         start_url: "/",
         display: "standalone",
-        background_color: "#141413",
-        theme_color: "#141413",
+        background_color: "#181818",
+        theme_color: "#181818",
       });
     }
     if (method === "GET" && p === "/api/remote/health") {
@@ -1995,8 +1411,13 @@ export function createRemoteBridge({
         sessions: sessions.size,
       });
     }
+    if (method === "POST" && p === "/api/remote/logout") {
+      return sendJson(res, { ok: true }, 200, {
+        "set-cookie": "claude_remote_token=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0",
+      });
+    }
     if (method === "POST" && p === "/api/remote/pair") {
-      readRawBody(req).then((raw) => {
+      withBody(req, res, (raw) => {
         const body = parseJson(raw);
         if (!consumePairCode(body.code || body.token)) {
           return sendJson(res, { error: "invalid_or_expired_code" }, 403);
@@ -2023,6 +1444,7 @@ export function createRemoteBridge({
         .sort((a, b) => String(b.updated_at).localeCompare(String(a.updated_at)));
       const catalog = getModels?.() || {};
       return sendJson(res, {
+        hostName: os.hostname().replace(/\.local$/i, "") || "ClaudeMom",
         environments: envs,
         sessions: sess,
         defaultModel: typeof catalog.defaultModel === "string" ? catalog.defaultModel : "",
@@ -2031,11 +1453,17 @@ export function createRemoteBridge({
     }
 
     if (method === "POST" && p === "/api/remote/sessions") {
-      readRawBody(req).then((raw) => {
+      withBody(req, res, (raw) => {
         const body = parseJson(raw);
-        const envId = typeof body.environmentId === "string" && environments.has(body.environmentId)
-          ? body.environmentId
-          : [...environments.values()].find((e) => e.online)?.id || null;
+        let envId = null;
+        if (typeof body.environmentId === "string" && body.environmentId.trim()) {
+          const requested = environments.get(body.environmentId.trim());
+          if (!requested) return sendJson(res, { error: "environment_not_found" }, 404);
+          if (!requested.online) return sendJson(res, { error: "environment_offline" }, 409);
+          envId = requested.id;
+        } else {
+          envId = [...environments.values()].find((e) => e.online)?.id || null;
+        }
         if (!envId) {
           return sendJson(res, { error: "no_online_environment" }, 409);
         }
@@ -2074,6 +1502,7 @@ export function createRemoteBridge({
       for (const r of s.mobileStreams) { try { r.end(); } catch {} }
       s.workerStreams.clear();
       s.mobileStreams.clear();
+      if (s.cliSessionId) cliSessionIndex.delete(s.cliSessionId);
       sessions.delete(s.id);
       scheduleSave();
       return sendJson(res, { ok: true });
@@ -2106,7 +1535,7 @@ export function createRemoteBridge({
     if (msgRoute && method === "POST") {
       const s = findSession(msgRoute[1]);
       if (!s) return sendJson(res, { error: "not_found" }, 404);
-      readRawBody(req).then((raw) => {
+      withBody(req, res, (raw) => {
         const body = parseJson(raw);
         const text = typeof body.text === "string" ? body.text.trim() : "";
         if (!text) return sendJson(res, { error: "empty_message" }, 400);
@@ -2120,7 +1549,7 @@ export function createRemoteBridge({
     if (modelRoute && method === "POST") {
       const s = findSession(modelRoute[1]);
       if (!s) return sendJson(res, { error: "not_found" }, 404);
-      readRawBody(req).then((raw) => {
+      withBody(req, res, (raw) => {
         const body = parseJson(raw);
         const model = typeof body.model === "string" ? body.model.trim() : "";
         if (!model) return sendJson(res, { error: "empty_model" }, 400);
@@ -2134,7 +1563,7 @@ export function createRemoteBridge({
     if (modeRoute && method === "POST") {
       const s = findSession(modeRoute[1]);
       if (!s) return sendJson(res, { error: "not_found" }, 404);
-      readRawBody(req).then((raw) => {
+      withBody(req, res, (raw) => {
         const body = parseJson(raw);
         const mode = typeof body.mode === "string" ? body.mode.trim() : "";
         const evt = sendSetPermissionMode(s, mode);
@@ -2148,7 +1577,7 @@ export function createRemoteBridge({
     if (titleRoute && method === "POST") {
       const s = findSession(titleRoute[1]);
       if (!s) return sendJson(res, { error: "not_found" }, 404);
-      readRawBody(req).then((raw) => {
+      withBody(req, res, (raw) => {
         const body = parseJson(raw);
         const title = typeof body.title === "string" ? body.title.trim() : "";
         if (!title) return sendJson(res, { error: "empty_title" }, 400);
@@ -2162,7 +1591,7 @@ export function createRemoteBridge({
     if (permRoute && method === "POST") {
       const s = findSession(permRoute[1]);
       if (!s) return sendJson(res, { error: "not_found" }, 404);
-      readRawBody(req).then((raw) => {
+      withBody(req, res, (raw) => {
         const body = parseJson(raw);
         const behavior = body.behavior === "allow" ? "allow" : "deny";
         const evt = sendPermissionDecision(s, permRoute[2], {
@@ -2179,7 +1608,7 @@ export function createRemoteBridge({
     if (intRoute && method === "POST") {
       const s = findSession(intRoute[1]);
       if (!s) return sendJson(res, { error: "not_found" }, 404);
-      readRawBody(req).then(() => {
+      withBody(req, res, () => {
         const evt = sendInterrupt(s);
         sendJson(res, { ok: true, sequence_num: evt.sequence_num });
       });

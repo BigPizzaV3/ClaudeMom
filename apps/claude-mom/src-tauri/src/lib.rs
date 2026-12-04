@@ -1,9 +1,11 @@
 //! ClaudeMom：用原版 Claude Desktop 的完整功能模式，直连自己配置的上游（Base URL + Key）。
 
+mod autostart;
 mod commands;
 mod host;
 mod log;
 mod market;
+mod takeover;
 mod upstreams;
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -46,6 +48,9 @@ pub fn run() {
         .setup(|app| {
             install_tray(app)?;
             if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
+                if std::env::args().any(|arg| arg == autostart::MINIMIZED_ARG) {
+                    let _ = window.hide();
+                }
                 let hide_target = window.clone();
                 window.on_window_event(move |event| {
                     // 关窗只是收起：本地服务要一直在，Claude 才连得上。真正退出走托盘菜单。
@@ -57,6 +62,7 @@ pub fn run() {
                     }
                 });
             }
+            takeover::spawn(app.handle().clone(), &EXITING);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -80,6 +86,8 @@ pub fn run() {
             commands::claude_mom_import,
             commands::claude_mom_fetch_models,
             commands::claude_mom_set_voice,
+            commands::claude_mom_autostart_status,
+            commands::claude_mom_set_autostart,
             commands::dictation_local_model_status,
             commands::download_dictation_local_model,
         ])

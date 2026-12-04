@@ -1,8 +1,9 @@
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { ask, open } from "@tauri-apps/plugin-dialog";
 import { Check, ChevronDown, Copy, Download, Eye, EyeOff, FolderOpen, Loader2, PackagePlus, Play, Plus, Puzzle, RefreshCw, Server, ShieldCheck, SlidersHorizontal, Smartphone, Square, Star, Trash2, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { API_FORMAT_LABELS, IMPORT_SOURCES, SOURCE_LABELS, WINDOW_PRESETS, claudeState, compareVersions, configInputText, configValues, emptyProfile, extensionRuntimeNote, formatWindow, hostOf, isOk, localizedText, modelLabel, normalizeModels, profileProblem, setupSteps, type ApiFormat, type ClaudeConfig, type ClaudeStatus, type CommandResult, type ExtensionConfigField, type ExtensionInfo, type MarketEntry, type RemoteControlInfo, type UpstreamBook, type UpstreamModel, type UpstreamProfile, templateLabel } from "./model";
+import { API_FORMAT_LABELS, IMPORT_SOURCES, SOURCE_LABELS, WINDOW_PRESETS, claudeState, compareVersions, configInputText, configValues, emptyProfile, extensionRuntimeNote, formatWindow, hostOf, isOk, localizedText, modelLabel, normalizeModels, profileProblem, setupSteps, type ApiFormat, type AutostartStatus, type ClaudeConfig, type ClaudeStatus, type CommandResult, type ExtensionConfigField, type ExtensionInfo, type MarketEntry, type RemoteControlInfo, type UpstreamBook, type UpstreamModel, type UpstreamProfile, templateLabel } from "./model";
 import { qrSvgData } from "./qr";
 import { checkForUpdate, currentVersion, installUpdate, type UpdateState } from "./updates";
 
@@ -94,6 +95,24 @@ export function ClaudeMomApp() {
       await refreshStatus();
     })();
   }, [acceptBook, refreshStatus]);
+
+  // 后台自动接管触发后立刻刷新状态。
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    void listen("claude-local-changed", () => {
+      if (disposed) return;
+      void refreshStatus();
+      say("已自动接管 Claude Desktop。");
+    }).then((fn) => {
+      if (disposed) fn();
+      else unlisten = fn;
+    }).catch(() => {});
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [refreshStatus]);
 
   // Claude 开着或本地服务在跑时每 3 秒刷新一次状态；闲着不轮询（检测要查进程和证书）。
   useEffect(() => {
@@ -360,6 +379,7 @@ export function ClaudeMomApp() {
                 busy={busy}
                 onAction={(action) => void claudeAction(action)}
                 onConfigure={(patch) => void configure(patch)}
+                onNotice={say}
                 onVoice={(enabled) => void setVoice(enabled)}
                 status={status}
               />
@@ -1080,12 +1100,65 @@ function VoiceModel({ onReady }: { onReady: () => void }) {
   );
 }
 
-function ClaudeSettings({ status, busy, onConfigure, onAction, onVoice }: {
+function DesktopBehaviorSection({ config, disabled, onConfigure, onNotice }: {
+  config: ClaudeConfig;
+  disabled: boolean;
+  onConfigure: (patch: Partial<ClaudeConfig>) => void;
+  onNotice: (text: string, tone?: "ok" | "error") => void;
+}) {
+  const [autostart, setAutostart] = useState<AutostartStatus | null>(null);
+  const [savingAutostart, setSavingAutostart] = useState(false);
+
+  useEffect(() => {
+    void invoke<CommandResult<AutostartStatus>>("claude_mom_autostart_status")
+      .then((result) => {
+        if (isOk(result)) setAutostart({ supported: result.supported, enabled: result.enabled });
+      })
+      .catch(() => {});
+  }, []);
+
+  const toggleAutostart = async (enabled: boolean) => {
+    setSavingAutostart(true);
+    try {
+      const result = await invoke<CommandResult<AutostartStatus>>("claude_mom_set_autostart", { enabled });
+      setAutostart({ supported: result.supported, enabled: result.enabled });
+      if (result.message) onNotice(result.message, isOk(result) ? "ok" : "error");
+    } catch (cause) {
+      onNotice(errorText(cause), "error");
+    } finally {
+      setSavingAutostart(false);
+    }
+  };
+
+  return (
+    <section className="cm-card">
+      <Toggle
+        checked={config.autoTakeover === true}
+        detail="ClaudeMom 挂在托盘时，直接双击桌面 / 程序坞里的 Claude 图标会自动关闭原版并用本地服务重拉；想临时用官方账号登录时关闭此开关即可。"
+        disabled={disabled}
+        label="自动接管 Claude Desktop"
+        onChange={(next) => onConfigure({ autoTakeover: next })}
+      />
+      {autostart?.supported ? (
+        <Toggle
+          checked={autostart.enabled}
+          detail="登录系统后自动在托盘后台启动 ClaudeMom（配合「自动接管」后，开机直接双击桌面 Claude 图标即可生效）。"
+          disabled={savingAutostart}
+          label="开机自动启动"
+          onChange={(next) => void toggleAutostart(next)}
+        />
+      ) : null}
+    </section>
+  );
+}
+
+function ClaudeSettings({ status, busy, onConfigure, onAction, onVoice, onNotice }: {
   status: ClaudeStatus | null;
   busy: string | null;
   onConfigure: (patch: Partial<ClaudeConfig>) => void;
   onAction: (action: ClaudeAction) => void;
   onVoice: (enabled: boolean) => void;
+  onNotice: (text: string, tone?: "ok" | "error") => void;
 }) {
   if (!status) return <div className="cm-placeholder"><Loader2 className="cm-spin" /></div>;
   const config = status.config;
@@ -1158,6 +1231,8 @@ function ClaudeSettings({ status, busy, onConfigure, onAction, onVoice }: {
           onChange={(next) => onConfigure({ importCliSessions: next })}
         />
       </section>
+
+      <DesktopBehaviorSection config={config} disabled={disabled} onConfigure={onConfigure} onNotice={onNotice} />
 
       <RemoteControlSection config={config} disabled={disabled} onConfigure={onConfigure} running={status.running} />
 
