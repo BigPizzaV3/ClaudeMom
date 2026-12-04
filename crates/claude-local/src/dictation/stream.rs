@@ -16,8 +16,7 @@ use tokio_tungstenite::tungstenite::{
 
 use super::engine::{self, EngineError};
 
-/// 本地兼容服务连听写服务时带的令牌头（与 Codex++ 一致）。
-pub const TOKEN_HEADER: &str = "X-Codex-Plus-Dictation-Token";
+pub use super::common::headers::{TOKEN_HEADER, header_value, is_websocket_upgrade};
 
 const DICTATION_WS_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 const DICTATION_WS_SESSION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(16 * 60);
@@ -626,34 +625,6 @@ where
     }
 }
 
-
-/// 请求头里取一个值（大小写不敏感，空值当没有）。
-pub fn header_value(headers: &str, header_name: &str) -> Option<String> {
-    headers
-        .lines()
-        .skip(1)
-        .find_map(|line| {
-            let (name, value) = line.split_once(':')?;
-            name.trim()
-                .eq_ignore_ascii_case(header_name)
-                .then(|| value.trim().to_string())
-        })
-        .filter(|value| !value.is_empty())
-}
-
-pub fn is_websocket_upgrade(raw_headers: &str) -> bool {
-    let header = |name: &str| {
-        raw_headers
-            .lines()
-            .skip(1)
-            .filter_map(|line| line.split_once(':'))
-            .find(|(key, _)| key.trim().eq_ignore_ascii_case(name))
-            .map(|(_, value)| value.trim().to_ascii_lowercase())
-    };
-    header("upgrade").is_some_and(|value| value == "websocket")
-        && header("connection").is_some_and(|value| value.split(',').any(|item| item.trim() == "upgrade"))
-}
-
 async fn write_json_response(
     stream: &mut tokio::net::TcpStream,
     status: &str,
@@ -1227,8 +1198,6 @@ mod tests {
         assert_eq!(u16::from(close.code), 1008);
         server.await.unwrap();
     }
-
-
 
     async fn read_request_head(stream: &mut tokio::net::TcpStream) -> (String, Vec<u8>) {
         let mut buffer = Vec::new();
