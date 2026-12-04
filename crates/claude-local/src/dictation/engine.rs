@@ -11,15 +11,13 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-/// 单次转写的音频上限（与 Codex++ 的听写接口一致）。
-pub const MAX_AUDIO_BODY_BYTES: usize = 25 * 1024 * 1024;
+pub use super::common::{EngineError, MAX_AUDIO_BODY_BYTES};
 const PCM_WAV_HEADER_BYTES: usize = 44;
 static LOCAL_RECOGNIZER_SLOTS: LazyLock<Arc<Semaphore>> =
     LazyLock::new(|| Arc::new(Semaphore::new(1)));
 static LOCAL_DOWNLOAD_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static LOCAL_DOWNLOAD_STATE: LazyLock<Mutex<Value>> =
     LazyLock::new(|| Mutex::new(json!({ "phase": "idle" })));
-
 
 const SENSEVOICE_MODEL_URL: &str = "https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/2365baeacb507f821a0c8120fcee3d484dba7a07/model.int8.onnx";
 const SENSEVOICE_MODEL_BYTES: u64 = 239_233_841;
@@ -30,36 +28,7 @@ const SENSEVOICE_TOKENS_BYTES: u64 = 315_894;
 const SENSEVOICE_TOKENS_SHA256: &str =
     "f449eb28dc567533d7fa59be34e2abca8784f771850c78a47fb731a31429a1dc";
 
-/// 转写失败：`status` 用 HTTP 状态码表达类别（400 输入、403 未启用、429 忙、503 模型未就绪等）。
-#[derive(Debug, Clone)]
-pub struct EngineError {
-    pub status: u16,
-    pub message: String,
-}
-
-impl EngineError {
-    pub fn new(status: u16, message: impl Into<String>) -> Self {
-        Self { status, message: message.into() }
-    }
-}
-
-impl std::fmt::Display for EngineError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.message)
-    }
-}
-
-impl std::error::Error for EngineError {}
-
-/// 模型目录：`$CODEX_HOME`（绝对路径时）或 `~/.codex` 下的 `speech-to-text/sensevoice-onnx`。
-pub fn model_dir() -> PathBuf {
-    let home = std::env::var_os("CODEX_HOME")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute() && path.is_dir())
-        .or_else(|| crate::user_dirs::BaseDirs::new().map(|dirs| dirs.home_dir().join(".codex")))
-        .unwrap_or_else(|| PathBuf::from(".codex"));
-    home.join("speech-to-text").join("sensevoice-onnx")
-}
+pub use super::common::model_dir;
 
 /// 只看文件大小（不算 SHA-256）：状态展示用，真正加载前还会全量校验。
 pub fn model_ready() -> bool {

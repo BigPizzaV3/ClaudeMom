@@ -25,12 +25,18 @@ url = "2"
 uuid.workspace = true
 # 导入页面扩展包（.zip）。
 zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
 futures-util = { workspace = true, optional = true }
 http = { version = "1", optional = true }
 reqwest = { workspace = true, optional = true }
 sherpa-onnx = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true, features = ["io-util", "net", "sync"] }
 tokio-tungstenite = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# 降级听写接口保留下游所需的 Tokio 类型。
+tokio = { workspace = true, optional = true, features = ["net", "sync"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"

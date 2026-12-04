@@ -19,7 +19,6 @@ pub mod user_dirs;
 #[cfg(windows)]
 pub mod winproc;
 
-#[cfg(feature = "dictation")]
 pub mod dictation;
 
 pub use backend::{
