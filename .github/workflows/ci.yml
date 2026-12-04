@@ -23,9 +23,9 @@ jobs:
           cache: npm
           cache-dependency-path: apps/claude-mom/package-lock.json
 
-      - name: 上游协议适配（Node）测试
+      - name: 上游协议适配与跨平台模块（Node）测试
         working-directory: crates/claude-local/runtime
-        run: node --test --test-timeout=30000 responses.test.mjs gateway.test.mjs
+        run: node --test --test-timeout=60000 responses.test.mjs gateway.test.mjs skills.test.mjs remote-bridge.test.mjs artifacts.test.mjs conversation-artifacts.test.mjs
 
       - uses: dtolnay/rust-toolchain@stable
 
