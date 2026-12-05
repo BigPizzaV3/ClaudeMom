@@ -5,6 +5,8 @@
 
 mod backend;
 mod platform;
+#[cfg(target_os = "linux")]
+mod profile_transaction;
 pub mod cli_import;
 pub mod desktop;
 pub mod extensions;
