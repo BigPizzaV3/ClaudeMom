@@ -1,6 +1,7 @@
-//! 原版 Claude Desktop 的本地兼容服务（完整功能模式）：资源与证书、代理进程、真实 profile 切换、启动 / 停止。
-//! 上游、设置、听写服务由宿主提供（见 [`crate::host::Host`]）。
+//! 原版 Claude Desktop 的本地兼容服务：macOS / Windows 提供完整功能模式与 3p 网关，Linux 提供 3p 网关模式；
+//! 负责运行时资源、代理进程、Profile 切换与启动 / 停止。上游、设置、听写服务由宿主提供（见 [`crate::host::Host`]）。
 
+#[cfg(test)]
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -48,6 +49,18 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const START_TIMEOUT: Duration = Duration::from_secs(12);
 const DICTATION_PREPARE_TIMEOUT: Duration = Duration::from_secs(90);
 static OPERATION: Mutex<()> = Mutex::new(());
+
+type OperationGuard = std::sync::MutexGuard<'static, ()>;
+
+fn lock_operation() -> OperationGuard {
+    OPERATION.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+fn try_lock_operation() -> Result<OperationGuard> {
+    OPERATION
+        .try_lock()
+        .map_err(|_| anyhow::anyhow!("另一项 Claude 本地服务操作正在进行"))
+}
 
 fn all_assets() -> impl Iterator<Item = &'static (&'static str, &'static [u8])> {
     GATEWAY_ASSETS
@@ -176,6 +189,8 @@ pub struct ClaudeLocalStatus {
     pub running: bool,
     /// Claude 还挂在本机代理上（哪怕代理进程已经退了）：这种「半开」状态要能按停止收尾。
     pub local_process: bool,
+    /// 本宿主仍需恢复之前切换的 Profile。
+    pub pending_profile_restore: bool,
     pub connected: bool,
     pub port: Option<u16>,
     pub ca_ready: bool,
@@ -193,6 +208,8 @@ pub struct ClaudeLocalStatus {
     /// 因为窗口比默认模型小、没有列给 Claude 的模型。
     pub hidden_models: Vec<String>,
     pub warning: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub warning_is_upstream: bool,
     pub needs_restart: bool,
 }
 
@@ -203,6 +220,15 @@ pub struct ClaudeLocalResult {
     pub message: String,
 }
 
+type PlatformLaunch = ();
+type PlatformRuntime = ();
+
+struct BackendLaunch {
+    port: Option<u16>,
+    start_hash: String,
+    platform: PlatformLaunch,
+}
+
 struct BackendRuntime {
     child: Child,
     stdin: Option<ChildStdin>,
@@ -210,6 +236,8 @@ struct BackendRuntime {
     instance_id: String,
     config_hash: String,
     gateway_token: String,
+    gateway_only: bool,
+    platform: PlatformRuntime,
 }
 
 fn runtime_slot() -> &'static Mutex<Option<BackendRuntime>> {
@@ -229,7 +257,7 @@ fn home_dir() -> PathBuf {
 
 /// 原版 Claude 本地模式支持的平台：macOS 与 Windows。
 fn platform_supported() -> bool {
-    cfg!(any(target_os = "macos", target_os = "windows"))
+    crate::capabilities::FULL_MODE_PLATFORM
 }
 
 /// Windows 上解析 Claude.exe 要走 PowerShell 查 Appx 包，冷启动很慢（status 每 3 秒
@@ -266,7 +294,7 @@ fn source_app() -> PathBuf {
     }
 }
 
-/// 官方应用自带的页面资源目录：mac 在 bundle 里，Windows 在 exe 旁边的 `resources/`。
+/// 官方应用自带的页面资源目录：macOS 在应用包内，Windows 在 exe 旁边的 `resources/`。
 fn desktop_resources(source: &Path) -> PathBuf {
     if cfg!(windows) {
         source
@@ -390,11 +418,7 @@ fn gateway_config_entry(port: u16, upstream: &Upstream) -> Value {
 /// 先写配置、最后写带标记的 `_meta.json`：中途失败时目录里没有 meta，Claude 不会用它；
 /// 这次新建的目录失败时直接删掉，不留来历不明的空目录。
 fn write_gateway_library(sets: &[ProfileSet], entry: &Value) -> Result<()> {
-    let meta = serde_json::to_vec_pretty(&json!({
-        "appliedId": GATEWAY_CONFIG_ID,
-        "entries": [{ "id": GATEWAY_CONFIG_ID, "name": "ClaudeMom" }],
-        GATEWAY_CONFIG_MARKER: true,
-    }))?;
+    let meta = serde_json::to_vec_pretty(&gateway_meta())?;
     let entry = serde_json::to_vec_pretty(entry)?;
     for (index, set) in sets.iter().enumerate() {
         // 主集合必写；其余集合（Windows 的 MSIX 虚拟化目录）只在 Claude 已经建过时写。
@@ -423,11 +447,23 @@ fn write_gateway_library(sets: &[ProfileSet], entry: &Value) -> Result<()> {
 }
 
 /// Claude Desktop 的一组 profile 目录：data 放 1p 的 userData（claude_desktop_config.json、Cache、claude-code-sessions），
-/// mode 是写 deploymentMode 的 Claude 目录，three_p 是 3p 模式的 userData。macOS 上 data 与 mode 相同。
+/// mode 是写 deploymentMode 的 Claude 目录，three_p 是 3p 模式的 userData。macOS 和 Linux 上 data 与 mode 相同。
 pub(crate) struct ProfileSet {
     pub(crate) data: PathBuf,
     pub(crate) mode: PathBuf,
     pub(crate) three_p: PathBuf,
+}
+
+#[allow(dead_code)] // 各平台只用自身的目录布局，测试覆盖全部分支。
+enum ProfilePlatform<'a> {
+    MacOs,
+    Windows {
+        roaming: Option<&'a Path>,
+        local: Option<&'a Path>,
+    },
+    Linux {
+        config: &'a Path,
+    },
 }
 
 fn profile_sets() -> Vec<ProfileSet> {
@@ -435,10 +471,28 @@ fn profile_sets() -> Vec<ProfileSet> {
     {
         let roaming = std::env::var_os("APPDATA").map(PathBuf::from);
         let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
-        return profile_sets_for(true, &home_dir(), roaming.as_deref(), local.as_deref());
+        return profile_sets_for(
+            ProfilePlatform::Windows {
+                roaming: roaming.as_deref(),
+                local: local.as_deref(),
+            },
+            &home_dir(),
+        );
     }
-    #[cfg(not(target_os = "windows"))]
-    profile_sets_for(false, &home_dir(), None, None)
+    #[cfg(target_os = "linux")]
+    {
+        let Some(base) = crate::user_dirs::BaseDirs::new() else {
+            return Vec::new();
+        };
+        profile_sets_for(
+            ProfilePlatform::Linux {
+                config: base.config_dir(),
+            },
+            base.home_dir(),
+        )
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    profile_sets_for(ProfilePlatform::MacOs, &home_dir())
 }
 
 /// 纯计算部分：目录由调用方注入，可在 mac 上测 Windows 布局。
@@ -447,20 +501,21 @@ fn profile_sets() -> Vec<ProfileSet> {
 /// 之后 `%LOCALAPPDATA%\Packages` 里每个 `Claude_*` / `AnthropicPBC.Claude_*` 包
 /// （大小写不敏感、排序后）各一组 MSIX 虚拟化目录。APPDATA/LOCALAPPDATA 缺失时
 /// 回退 `home\AppData\Roaming|Local`。返回的第一组是主集合。
-fn profile_sets_for(
-    windows: bool,
-    home: &Path,
-    roaming: Option<&Path>,
-    local: Option<&Path>,
-) -> Vec<ProfileSet> {
-    if !windows {
-        let support = home.join("Library/Application Support");
-        return vec![ProfileSet {
-            data: support.join("Claude"),
-            mode: support.join("Claude"),
-            three_p: support.join("Claude-3p"),
-        }];
-    }
+fn profile_sets_for(platform: ProfilePlatform<'_>, home: &Path) -> Vec<ProfileSet> {
+    let (roaming, local) = match platform {
+        ProfilePlatform::Windows { roaming, local } => (roaming, local),
+        other => {
+            let support = match other {
+                ProfilePlatform::Linux { config } => config.to_owned(),
+                _ => home.join("Library/Application Support"),
+            };
+            return vec![ProfileSet {
+                data: support.join("Claude"),
+                mode: support.join("Claude"),
+                three_p: support.join("Claude-3p"),
+            }];
+        }
+    };
     let roaming = roaming
         .map(Path::to_path_buf)
         .unwrap_or_else(|| home.join("AppData").join("Roaming"));
@@ -498,9 +553,12 @@ fn profile_sets_for(
     sets
 }
 
-fn install_assets(root: &Path) -> Result<()> {
+fn write_assets(
+    root: &Path,
+    assets: impl Iterator<Item = &'static (&'static str, &'static [u8])>,
+) -> Result<()> {
     private_dir(root)?;
-    for (name, contents) in all_assets() {
+    for (name, contents) in assets {
         let path = root.join(name);
         if fs::read(&path).is_ok_and(|existing| existing == *contents) {
             continue;
@@ -510,6 +568,11 @@ fn install_assets(root: &Path) -> Result<()> {
         }
         write_private(&path, contents)?;
     }
+    Ok(())
+}
+
+fn install_assets(root: &Path) -> Result<()> {
+    write_assets(root, all_assets())?;
     // 信任标记：代理据此确认旁边的 mock/ 是我们安装的内嵌模板（而非来路不明的数据）。
     if !TEMPLATE_ASSETS.is_empty() {
         write_private(
@@ -563,6 +626,7 @@ fn probe(command: &mut Command, timeout: Duration) -> Result<(bool, Vec<u8>)> {
     }
 }
 
+#[cfg(any(target_os = "macos", windows))]
 fn checked(command: &mut Command, timeout: Duration, message: &str) -> Result<()> {
     ensure!(probe(command, timeout)?.0, "{message}");
     Ok(())
@@ -744,7 +808,25 @@ fn assets_digest() -> &'static str {
 }
 
 fn config_hash(config: &ClaudeLocalSettings) -> String {
-    hash_with_desktop(config, host().upstream_fingerprint(config), desktop_fingerprint())
+    hash_with_desktop(
+        config,
+        host().upstream_fingerprint(config),
+        desktop_fingerprint(&desktop_resources(&source_app())),
+    )
+}
+
+fn config_hash_for_resources(
+    config: &ClaudeLocalSettings,
+    resources: Option<&Path>,
+    preview: Option<&Upstream>,
+) -> String {
+    hash_with_desktop(
+        config,
+        preview
+            .map(|upstream| host().prepared_upstream_fingerprint(config, upstream))
+            .unwrap_or_else(|| host().upstream_fingerprint(config)),
+        resources.and_then(desktop_fingerprint),
+    )
 }
 
 fn hash_with_desktop(config: &ClaudeLocalSettings, upstream: Value, desktop: Option<(u64, u128)>) -> String {
@@ -762,8 +844,8 @@ fn hash_with_desktop(config: &ClaudeLocalSettings, upstream: Value, desktop: Opt
 /// 安装包里 `app.asar` 的大小与修改时间。受管路径的官方页面和资源都从它读，
 /// Desktop 更新后它会变：算进配置指纹，本地服务就会重启换上新页面，状态里也会提示重启。
 /// 只读文件元数据，不起进程（状态每 3 秒刷新一次）。
-fn desktop_fingerprint() -> Option<(u64, u128)> {
-    let meta = fs::metadata(desktop_resources(&source_app()).join("app.asar")).ok()?;
+fn desktop_fingerprint(resources: &Path) -> Option<(u64, u128)> {
+    let meta = fs::metadata(resources.join("app.asar")).ok()?;
     let modified = meta
         .modified()
         .ok()?
@@ -863,12 +945,17 @@ pub fn pick_context_tokens(resolved: Option<u64>, inherited: Option<u64>) -> Opt
     usable(resolved).or_else(|| usable(inherited))
 }
 
-fn validate_config(mut config: ClaudeLocalSettings) -> Result<ClaudeLocalSettings> {
+fn validate_model(config: &mut ClaudeLocalSettings) -> Result<()> {
     config.model = config.model.trim().to_string();
     ensure!(
         config.model.len() <= 512 && !config.model.chars().any(char::is_control),
         "模型名称包含无效字符或过长"
     );
+    Ok(())
+}
+
+fn validate_config(mut config: ClaudeLocalSettings) -> Result<ClaudeLocalSettings> {
+    validate_model(&mut config)?;
     if config.force_background_mode {
         config.background_mode = true;
     }
@@ -886,7 +973,12 @@ fn validate_config(mut config: ClaudeLocalSettings) -> Result<ClaudeLocalSetting
 /// 管理器重启后代理随之退出，而 Claude 还指着那个端口：在原端口把代理拉起来，
 /// Claude 的重试就能自己连上（换端口它永远连不上）。
 pub fn resume_attached_proxy() -> Result<Option<u16>> {
-    if !platform_supported() {
+    let op = lock_operation();
+    resume_attached_proxy_locked(&op)
+}
+
+fn resume_attached_proxy_locked(op: &OperationGuard) -> Result<Option<u16>> {
+    if !crate::capabilities::FULL_MODE_PLATFORM {
         return Ok(None);
     }
     let config = host().load_config()?;
@@ -904,13 +996,26 @@ pub fn resume_attached_proxy() -> Result<Option<u16>> {
     install_assets(&root)?;
     let upstream = host().prepare_upstream(&config)?;
     sync_model_compact_windows(&root, &config, &upstream);
-    start_backend(&root, &node, &config, &upstream, Some(port)).map(Some)
+    start_backend(
+        op,
+        &root,
+        &node,
+        &config,
+        &upstream,
+        BackendLaunch {
+            port: Some(port),
+            start_hash: config_hash(&config),
+            platform: (),
+        },
+    )
+    .map(Some)
 }
 
-fn parse_ready(value: &Value, instance: &str, pid: u32) -> Option<u16> {
+fn parse_ready(value: &Value, instance: &str, pid: u32, gateway_only: bool) -> Option<u16> {
     if value.get("instanceId")?.as_str()? != instance
         || value.get("pid")?.as_u64()? != u64::from(pid)
         || value.get("mode")?.as_str()? != "mock"
+        || value.get("gatewayOnly")?.as_bool()? != gateway_only
     {
         return None;
     }
@@ -998,47 +1103,106 @@ fn runtime_status() -> Option<(u16, String, String, Value)> {
     let instance = runtime.instance_id.clone();
     let hash = runtime.config_hash.clone();
     let pid = runtime.child.id();
+    let gateway_only = runtime.gateway_only;
     drop(slot);
     let health = read_health(port).ok()?;
-    (parse_ready(&health, &instance, pid) == Some(port)).then_some((port, instance, hash, health))
+    (parse_ready(&health, &instance, pid, gateway_only) == Some(port))
+        .then_some((port, instance, hash, health))
+}
+
+/// 平台探测只组装本地环境；连接判断、配置指纹和公共状态结构保持共用。
+#[derive(Default)]
+struct PlatformStatus {
+    pending_profile_restore: bool,
+    resources_dir: Option<PathBuf>,
+    profile_blocked: bool,
+    supported: bool,
+    source_app: String,
+    version: String,
+    claude_running: bool,
+    local_process: bool,
+    launch_hash: Option<String>,
+    ready: bool,
+    trusted: bool,
+    machine_trusted: bool,
+    dictation_ready: bool,
+    templates: Vec<TemplateVersion>,
+    warning: Option<String>,
+}
+
+fn collect_platform_status(
+    root: &Path,
+    config: &ClaudeLocalSettings,
+    port: Option<u16>,
+) -> Result<PlatformStatus> {
+    let source = source_app();
+    let processes = claude_processes()?;
+    let local_process = port
+        .or_else(|| ready_port(root))
+        .is_some_and(|p| processes_use_proxy(&processes, p));
+    let launch_hash = fs::read(root.join("launch.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .and_then(|value| value.get("configHash")?.as_str().map(str::to_owned));
+    let ready = ca_ready(root);
+    #[cfg(windows)]
+    let machine_trusted = ready && ca_trusted_machine(root);
+    #[cfg(not(windows))]
+    let machine_trusted = false;
+    Ok(PlatformStatus {
+        pending_profile_restore: false,
+        resources_dir: Some(desktop_resources(&source)),
+        profile_blocked: false,
+        supported: source_supported(&source),
+        version: version(&source),
+        source_app: source.to_string_lossy().into_owned(),
+        claude_running: !processes.is_empty(),
+        local_process,
+        launch_hash,
+        ready,
+        trusted: ca_trusted(root, config.cowork),
+        machine_trusted,
+        dictation_ready: host().dictation_ready(config),
+        templates: template_versions(),
+        warning: None,
+    })
 }
 
 pub fn status() -> Result<ClaudeLocalStatus> {
+    status_with_capabilities().map(|(status, _)| status)
+}
+
+/// 状态与能力共享一次 Profile 探测，轮询期间的归属一致。
+pub fn status_with_capabilities() -> Result<(ClaudeLocalStatus, crate::ClaudeLocalCapabilities)> {
     let config = host().load_config()?;
     let root = root_dir();
-    let source = source_app();
-    let processes = claude_processes()?;
-    let claude_running = !processes.is_empty();
     let runtime = runtime_status();
-    // 完整功能模式直接用真实 profile，无 --user-data-dir；按代理端口识别本地进程。
-    let port_hint = runtime
-        .as_ref()
-        .map(|(port, _, _, _)| *port)
-        .or_else(|| ready_port(&root));
-    let local_process =
-        port_hint.is_some_and(|port| processes_use_proxy(&processes, port));
+    let platform = collect_platform_status(&root, &config, runtime.as_ref().map(|r| r.0))?;
     let running = runtime.is_some();
-    let connected = local_process
+    let connected = platform.local_process
         && runtime.as_ref().is_some_and(|(_, _, _, health)| {
             health
                 .get("lastClientAt")
                 .is_some_and(|last| !last.is_null())
         });
-    let previous_launch = fs::read(root.join("launch.json"))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
-    let changed_since_launch = previous_launch
-        .as_ref()
-        .and_then(|value| value.get("configHash"))
-        .and_then(Value::as_str)
-        .is_some_and(|hash| hash != config_hash(&config));
-    let needs_restart = (config.enabled && claude_running && (!local_process || !running))
-        || runtime
-            .as_ref()
-            .is_some_and(|(_, _, hash, _)| hash != &config_hash(&config))
-        || (!config.enabled && local_process)
-        || (claude_running && changed_since_launch);
+    let launch_hash = platform.launch_hash.as_deref();
     let preview = host().preview_upstream(&config);
+    let current_hash = (launch_hash.is_some() || running).then(|| {
+        config_hash_for_resources(
+            &config,
+            platform.resources_dir.as_deref(),
+            preview.as_ref().ok(),
+        )
+    });
+    let changed_since_launch =
+        launch_hash.is_some_and(|hash| Some(hash) != current_hash.as_deref());
+    let needs_restart =
+        (config.enabled && platform.claude_running && (!platform.local_process || !running))
+            || runtime
+                .as_ref()
+                .is_some_and(|(_, _, hash, _)| Some(hash.as_str()) != current_hash.as_deref())
+            || (!config.enabled && platform.local_process)
+            || (platform.claude_running && changed_since_launch);
     let (models, hidden_models, context_window, upstream_problem) = match &preview {
         Ok(upstream) => (
             upstream.models.clone(),
@@ -1048,14 +1212,10 @@ pub fn status() -> Result<ClaudeLocalStatus> {
         ),
         Err(error) => (Vec::new(), Vec::new(), None, Some(format!("{error:#}"))),
     };
-    let ready = ca_ready(&root);
-    let trusted = ready && ca_trusted(&root, config.cowork);
-    #[cfg(windows)]
-    let machine_trusted = ready && ca_trusted_machine(&root);
-    #[cfg(not(windows))]
-    let machine_trusted = false;
-    let dictation_ready = host().dictation_ready(&config);
-    let warning = if let Some(warning) = runtime
+    let mut warning_is_upstream = false;
+    let warning = if platform.warning.is_some() {
+        platform.warning
+    } else if let Some(warning) = runtime
         .as_ref()
         .and_then(|(_, _, _, health)| health.get("warning"))
         .and_then(Value::as_str)
@@ -1063,54 +1223,97 @@ pub fn status() -> Result<ClaudeLocalStatus> {
     {
         Some(warning.to_string())
     } else if let Some(problem) = upstream_problem {
+        warning_is_upstream = true;
         Some(problem)
-    } else if config.enabled && !trusted {
+    } else if config.enabled
+        && !config.three_p_mode
+        && crate::capabilities::FULL_MODE_PLATFORM
+        && !platform.trusted
+    {
         Some("首次使用需要准备并信任本地证书".into())
-    } else if config.enabled && config.voice_input && !dictation_ready {
+    } else if config.enabled
+        && config.voice_input
+        && crate::capabilities::FULL_MODE_PLATFORM
+        && !platform.dictation_ready
+    {
         Some("本地听写尚未就绪，请在语音设置中启用 SenseVoice 并准备模型".into())
-    } else {
+    } else if crate::capabilities::FULL_MODE_PLATFORM {
         fs::read_to_string(root.join("compatibility-warning.txt"))
             .ok()
             .filter(|text| !text.is_empty())
+    } else {
+        None
     };
-    Ok(ClaudeLocalStatus {
-        supported: source_supported(&source),
-        version: version(&source),
-        source_app: source.to_string_lossy().into_owned(),
-        claude_running,
+    let status = ClaudeLocalStatus {
+        supported: platform.supported,
+        version: platform.version,
+        source_app: platform.source_app,
+        claude_running: platform.claude_running,
         running,
-        local_process,
+        local_process: platform.local_process,
+        pending_profile_restore: platform.pending_profile_restore,
         connected,
         port: runtime.map(|(port, _, _, _)| port),
-        ca_ready: ready,
-        ca_trusted: trusted,
+        ca_ready: platform.ready,
+        ca_trusted: platform.trusted,
         ca_machine_supported: cfg!(windows),
-        ca_machine_trusted: machine_trusted,
-        templates: template_versions(),
+        ca_machine_trusted: platform.machine_trusted,
+        templates: platform.templates,
         node_available: node_runtime().is_some(),
-        dictation_ready,
+        dictation_ready: platform.dictation_ready,
         config,
         models,
         context_window,
         hidden_models,
         warning,
+        warning_is_upstream,
         needs_restart,
-    })
+    };
+    let capabilities =
+        crate::capabilities::capabilities_with_profile(&status, platform.profile_blocked);
+    Ok((status, capabilities))
 }
 
 pub fn configure(config: ClaudeLocalSettings) -> Result<ClaudeLocalStatus> {
-    let _guard = OPERATION
-        .try_lock()
-        .map_err(|_| anyhow::anyhow!("另一项 Claude 本地服务操作正在进行"))?;
-    let config = validate_config(config)?;
-    host().save_config(&config)?;
+    let op = try_lock_operation()?;
+    save_config_value(&op, config)?;
     status()
+}
+
+/// 在操作锁内合并局部设置并保存。
+pub fn configure_patch(
+    patch: serde_json::Map<String, Value>,
+) -> Result<(ClaudeLocalStatus, crate::ClaudeLocalCapabilities)> {
+    let op = try_lock_operation()?;
+    save_config_patch(&op, patch)?;
+    status_with_capabilities()
+}
+
+fn save_config_value(_op: &OperationGuard, config: ClaudeLocalSettings) -> Result<()> {
+    host().save_config(&validate_config(config)?)
+}
+
+fn save_config_patch(_op: &OperationGuard, patch: serde_json::Map<String, Value>) -> Result<()> {
+    let config = merge_config_patch(&host().load_config()?, patch)?;
+    host().save_config(&validate_config(config)?)
+}
+
+fn merge_config_patch(
+    latest: &ClaudeLocalSettings,
+    patch: serde_json::Map<String, Value>,
+) -> Result<ClaudeLocalSettings> {
+    let Value::Object(mut fields) = serde_json::to_value(latest)? else {
+        unreachable!("Claude 设置应序列化为 JSON 对象");
+    };
+    fields.extend(patch);
+    Ok(serde_json::from_value(Value::Object(fields))?)
 }
 
 fn wait_backend_ready(
     child: &mut Child,
     ready_file: &Path,
     instance: &str,
+    gateway_only: bool,
     timeout: Duration,
 ) -> Result<u16> {
     let deadline = Instant::now() + timeout;
@@ -1121,9 +1324,10 @@ fn wait_backend_ready(
         );
         if let Ok(bytes) = fs::read(ready_file)
             && let Ok(value) = serde_json::from_slice::<Value>(&bytes)
-            && let Some(port) = parse_ready(&value, instance, child.id())
-            && read_health(port)
-                .is_ok_and(|health| parse_ready(&health, instance, child.id()) == Some(port))
+            && let Some(port) = parse_ready(&value, instance, child.id(), gateway_only)
+            && read_health(port).is_ok_and(|health| {
+                parse_ready(&health, instance, child.id(), gateway_only) == Some(port)
+            })
         {
             return Ok(port);
         }
@@ -1132,27 +1336,135 @@ fn wait_backend_ready(
     }
 }
 
-fn start_backend(
-    root: &Path,
-    node: &Path,
-    config: &ClaudeLocalSettings,
-    upstream: &Upstream,
-    preferred_port: Option<u16>,
-) -> Result<u16> {
-    if let Some((port, _, hash, _)) = runtime_status()
-        && hash == config_hash(config)
-    {
-        return Ok(port);
-    }
-    stop_backend();
-    ensure!(upstream.ready(), "还没有可用的上游：先配置上游并选一个默认模型");
+fn gateway_only(three_p_mode: bool) -> bool {
+    cfg!(target_os = "linux") && three_p_mode
+}
+
+fn reusable_backend_port(start_hash: &str, preferred_port: Option<u16>) -> Option<u16> {
+    let (port, _, hash, _) = runtime_status()?;
+    (hash == start_hash && preferred_port.is_none_or(|preferred| preferred == port)).then_some(port)
+}
+
+fn prepare_backend_launch(config: &ClaudeLocalSettings) -> Result<()> {
     // 本地听写的转写走宿主的听写服务（它写 dictation-helper.json 凭据），开着原生听写时先确保它在线。
     if config.voice_input {
         host().prepare_dictation_service()?;
     }
     // 注入计划在本地服务起来之前备好：页面一加载就要用。
     crate::extensions::refresh_page_plan();
-    let instance = uuid::Uuid::new_v4().to_string();
+    Ok(())
+}
+
+fn configure_backend_command(
+    command: &mut Command,
+    root: &Path,
+    config: &ClaudeLocalSettings,
+    _instance: uuid::Uuid,
+    _platform: &PlatformLaunch,
+) {
+    command
+        .env_remove("CLAUDE_LOCAL_GATEWAY_CLIENT_TOKEN")
+        .arg("--ca")
+        .arg(root.join("ca"))
+        .env("CODEX_PLUS_STATE_DIR", host().state_dir())
+        .env("CLAUDE_LOCAL_CACHE_DIR", root.join(".cache"))
+        .env("CLAUDE_LOCAL_WEB_I18N_DIR", root.join("catalogs"))
+        .env(
+            "CLAUDE_LOCAL_DESKTOP_RESOURCES",
+            desktop_resources(&source_app()),
+        )
+        .env("CLAUDE_LOCAL_STATE_FILE", root.join("conversations.json"))
+        .env("CLAUDE_LOCAL_LOCALIZATION", flag(config.localization))
+        .env(
+            "CLAUDE_LOCAL_BUILTIN_EXTENSIONS_DIR",
+            root.join(crate::extensions::BUILTIN_DIR),
+        )
+        .env("CLAUDE_LOCAL_EXTENSIONS_DIR", root.join("extensions"))
+        .env(
+            "CLAUDE_LOCAL_EXTENSIONS_STATE",
+            root.join("extensions.json"),
+        )
+        .env(
+            "CLAUDE_LOCAL_PAGE_PLAN",
+            root.join(crate::extensions::plan::PLAN_FILE),
+        )
+        .env(
+            "CLAUDE_LOCAL_PAGE_STATUS",
+            root.join(crate::extensions::STATUS_FILE),
+        )
+        .env("CLAUDE_LOCAL_VOICE_INPUT", flag(config.voice_input))
+        .env("CLAUDE_LOCAL_COMPUTER_USE", flag(config.computer_use))
+        .env("CLAUDE_LOCAL_BACKGROUND_MODE", flag(config.background_mode))
+        .env(
+            "CLAUDE_LOCAL_FORCE_BACKGROUND_MODE",
+            flag(config.force_background_mode),
+        )
+        .env("CLAUDE_LOCAL_COWORK", flag(config.cowork))
+        .env("CLAUDE_LOCAL_HUB_HOME", flag(config.hub_home))
+        .env("CLAUDE_LOCAL_TEMPLATE", config.template.trim())
+        .env(
+            "CLAUDE_LOCAL_HIDE_UNROUTED_MODELS",
+            flag(config.hide_unrouted_models),
+        )
+        .env("CLAUDE_LOCAL_DISPLAY_NAME", config.effective_display_name())
+        .env("CLAUDE_LOCAL_EMAIL", config.effective_email())
+        .env("CLAUDE_LOCAL_PLAN", config.normalized_plan())
+        .env("CLAUDE_LOCAL_REMOTE_CONTROL", flag(config.remote_control))
+        .env(
+            "CLAUDE_LOCAL_REMOTE_HOST",
+            if config.remote_control_lan {
+                "0.0.0.0"
+            } else {
+                "127.0.0.1"
+            },
+        )
+        .env(
+            "CLAUDE_LOCAL_REMOTE_PORT",
+            config.remote_control_port.to_string(),
+        );
+    if let Some(dir) = recorded_data_dir() {
+        command.env("CLAUDE_LOCAL_RECORDED_DIR", dir);
+    }
+    if let Some(receipt) = host().extension_host_receipt() {
+        command.env("CLAUDE_LOCAL_EXT_HOST_RECEIPT", receipt);
+    }
+}
+
+fn finalize_backend_launch(
+    _platform: PlatformLaunch,
+    _instance: uuid::Uuid,
+    _pid: u32,
+) -> Result<PlatformRuntime> {
+    Ok(())
+}
+
+fn finish_proxy_stop(_platform: PlatformRuntime, exited: std::io::Result<()>) -> Result<()> {
+    let _ = exited;
+    Ok(())
+}
+
+fn cleanup_after_proxy_stop() {
+    let root = root_dir();
+    reap_stale_proxy_unlocked(&root);
+    reap_orphan_proxies(&root);
+}
+
+fn start_backend(
+    _op: &OperationGuard,
+    root: &Path,
+    node: &Path,
+    config: &ClaudeLocalSettings,
+    upstream: &Upstream,
+    launch: BackendLaunch,
+) -> Result<u16> {
+    if let Some(port) = reusable_backend_port(&launch.start_hash, launch.port) {
+        return Ok(port);
+    }
+    stop_proxy()?;
+    ensure!(upstream.ready(), "还没有可用的上游：先配置上游并选一个默认模型");
+    prepare_backend_launch(config)?;
+    let gateway_only = gateway_only(config.three_p_mode);
+    let instance = uuid::Uuid::new_v4();
     let ready_file = root.join("ready.json");
     let log = private_file(&root.join("proxy.log"))?;
     let mut command = hidden_command(node);
@@ -1162,24 +1474,20 @@ fn start_backend(
         // 请求日志默认关（会记下访问的路径）；排障时在宿主进程环境里设 CLAUDE_LOCAL_LOG=1 打开，写进 proxy.log。
         .args([
             "--port",
-            &preferred_port.unwrap_or(0).to_string(),
+            &launch.port.unwrap_or(0).to_string(),
             "--mode",
             "mock",
             "--log",
             if std::env::var("CLAUDE_LOCAL_LOG").is_ok_and(|value| value == "1") { "1" } else { "0" },
-            "--ca",
         ])
-        .arg(root.join("ca"))
         .current_dir(root)
         .env("CLAUDE_LOCAL_MANAGED", "1")
-        // 代理脚本按这个目录找听写凭据（变量名沿用 Codex++ 的，脚本两边共用）。
-        .env("CODEX_PLUS_STATE_DIR", host().state_dir())
-        .env("CLAUDE_LOCAL_CACHE_DIR", root.join(".cache"))
-        .env("CLAUDE_LOCAL_WEB_I18N_DIR", root.join("catalogs"))
-        .env("CLAUDE_LOCAL_UPSTREAM_PROXY", upstream_web_proxy().unwrap_or_default())
+        .env("CLAUDE_LOCAL_GATEWAY_ONLY", flag(gateway_only))
+        .env("CLAUDE_LOCAL_READY_FILE", &ready_file)
+        .env("CLAUDE_LOCAL_INSTANCE_ID", instance.to_string())
         .env(
-            "CLAUDE_LOCAL_DESKTOP_RESOURCES",
-            desktop_resources(&source_app()),
+            "CLAUDE_LOCAL_UPSTREAM_PROXY",
+            upstream_web_proxy().unwrap_or_default(),
         )
         .env("CLAUDE_LOCAL_GATEWAY_URL", &upstream.root)
         .env("CLAUDE_LOCAL_GATEWAY_API_FORMAT", &upstream.api_format)
@@ -1201,58 +1509,38 @@ fn start_backend(
         .env(
             "CLAUDE_LOCAL_GATEWAY_DEFAULT_WINDOW",
             upstream.default_window.unwrap_or_default().to_string(),
-        )
-        .env("CLAUDE_LOCAL_STATE_FILE", root.join("conversations.json"))
-        .env("CLAUDE_LOCAL_READY_FILE", &ready_file)
-        .env("CLAUDE_LOCAL_INSTANCE_ID", &instance)
-        .env("CLAUDE_LOCAL_LOCALIZATION", flag(config.localization))
-        .env("CLAUDE_LOCAL_BUILTIN_EXTENSIONS_DIR", root.join(crate::extensions::BUILTIN_DIR))
-        .env("CLAUDE_LOCAL_EXTENSIONS_DIR", root.join("extensions"))
-        .env("CLAUDE_LOCAL_EXTENSIONS_STATE", root.join("extensions.json"))
-        .env("CLAUDE_LOCAL_PAGE_PLAN", root.join(crate::extensions::plan::PLAN_FILE))
-        .env("CLAUDE_LOCAL_PAGE_STATUS", root.join(crate::extensions::STATUS_FILE))
-        .env("CLAUDE_LOCAL_VOICE_INPUT", flag(config.voice_input))
-        .env("CLAUDE_LOCAL_COMPUTER_USE", flag(config.computer_use))
-        .env("CLAUDE_LOCAL_BACKGROUND_MODE", flag(config.background_mode))
-        .env("CLAUDE_LOCAL_FORCE_BACKGROUND_MODE", flag(config.force_background_mode))
-        .env("CLAUDE_LOCAL_COWORK", flag(config.cowork))
-        .env("CLAUDE_LOCAL_HUB_HOME", flag(config.hub_home))
-        .env("CLAUDE_LOCAL_TEMPLATE", config.template.trim())
-        .env("CLAUDE_LOCAL_HIDE_UNROUTED_MODELS", flag(config.hide_unrouted_models))
-        .env("CLAUDE_LOCAL_DISPLAY_NAME", config.effective_display_name())
-        .env("CLAUDE_LOCAL_EMAIL", config.effective_email())
-        .env("CLAUDE_LOCAL_PLAN", config.normalized_plan())
-        .env("CLAUDE_LOCAL_REMOTE_CONTROL", flag(config.remote_control))
-        .env(
-            "CLAUDE_LOCAL_REMOTE_HOST",
-            if config.remote_control_lan { "0.0.0.0" } else { "127.0.0.1" },
-        )
-        .env("CLAUDE_LOCAL_REMOTE_PORT", config.remote_control_port.to_string());
-    if let Some(dir) = recorded_data_dir() {
-        command.env("CLAUDE_LOCAL_RECORDED_DIR", dir);
-    }
-    // 宿主自己托管拓展后台时，把它的凭据文件告诉本地服务：页面的后台调用转给宿主，同一个拓展只有一个后台实例。
-    if let Some(receipt) = host().extension_host_receipt() {
-        command.env("CLAUDE_LOCAL_EXT_HOST_RECEIPT", receipt);
-    }
+        );
+    configure_backend_command(&mut command, root, config, instance, &launch.platform);
     command
         .stdin(Stdio::piped())
         .stdout(log.try_clone()?)
         .stderr(log);
     let mut child = command.spawn().context("无法启动 Claude 本地兼容服务")?;
     let stdin = child.stdin.take();
-    let started = wait_backend_ready(&mut child, &ready_file, &instance, START_TIMEOUT);
+    let started = wait_backend_ready(
+        &mut child,
+        &ready_file,
+        &instance.to_string(),
+        gateway_only,
+        START_TIMEOUT,
+    )
+    .and_then(|port| {
+        let platform = finalize_backend_launch(launch.platform, instance, child.id())?;
+        Ok((port, platform))
+    });
     match started {
-        Ok(port) => {
+        Ok((port, platform)) => {
             *runtime_slot()
                 .lock()
                 .unwrap_or_else(|error| error.into_inner()) = Some(BackendRuntime {
                 child,
                 stdin,
                 port,
-                instance_id: instance,
-                config_hash: config_hash(config),
+                instance_id: instance.to_string(),
+                config_hash: launch.start_hash,
                 gateway_token: upstream.token.clone(),
+                gateway_only,
+                platform,
             });
             Ok(port)
         }
@@ -1309,10 +1597,7 @@ fn strip_inherited_proxy(command: &mut Command) {
     }
 }
 
-/// 宿主自己的启动方式（Codex++ 的 3p 模式）用：清掉会干扰 Electron / 内置 Claude Code 的继承变量，
-/// 按宿主的设置补参数和环境后，以分离进程启动原版 Claude Desktop。
-pub fn launch_claude(source: &Path, configure: impl FnOnce(&mut Command)) -> Result<()> {
-    let mut command = hidden_command(executable(source));
+fn scrub_desktop_env(command: &mut Command) {
     for name in [
         "ELECTRON_RUN_AS_NODE",
         "ELECTRON_NO_ASAR",
@@ -1322,35 +1607,52 @@ pub fn launch_claude(source: &Path, configure: impl FnOnce(&mut Command)) -> Res
     ] {
         command.env_remove(name);
     }
+}
+
+/// 宿主自己的启动方式（Codex++ 的 3p 模式）用：清掉会干扰 Electron / 内置 Claude Code 的继承变量，
+/// 按宿主的设置补参数和环境后，以分离进程启动原版 Claude Desktop。
+pub fn launch_claude(source: &Path, configure: impl FnOnce(&mut Command)) -> Result<()> {
+    let mut command = hidden_command(executable(source));
+    scrub_desktop_env(&mut command);
     configure(&mut command);
     spawn_detached(&mut command, source, "无法启动原版 Claude Desktop")
 }
 
-/// 只停止本程序自己持有的代理进程，不关闭 Claude 或其它实例。
 pub fn stop_backend() {
+    let op = lock_operation();
+    stop_backend_locked(&op);
+}
+
+fn stop_backend_locked(_op: &OperationGuard) {
+    let _ = stop_proxy();
+}
+
+/// 不获取 `OPERATION` 的底层停服实现（只短持有 `runtime_slot`）：
+/// 可在持有 `OPERATION` 时或非 Linux 的 `shutdown_on_exit` 中安全调用。
+fn stop_proxy() -> Result<bool> {
     let runtime = runtime_slot()
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .take();
+    let stopped = runtime.is_some();
     if let Some(mut runtime) = runtime {
         runtime.stdin.take();
-        terminate_child(&mut runtime.child, Duration::from_secs(2));
+        let exited = terminate_child(&mut runtime.child, Duration::from_secs(2));
+        finish_proxy_stop(runtime.platform, exited)?;
     }
-    let root = root_dir();
-    reap_stale_proxy(&root);
-    reap_orphan_proxies(&root);
+    cleanup_after_proxy_stop();
+    Ok(stopped)
 }
 
-/// 应用退出时停止本地代理并清理临时写入的 egressProxyUrl 策略。
 pub fn shutdown_on_exit() {
-    stop_backend();
-    if let Ok(_guard) = OPERATION.try_lock() {
+    let _ = stop_proxy();
+    if let Ok(_op) = OPERATION.try_lock() {
         let _ = remove_managed_egress_config_libraries(&profile_sets());
     }
 }
 
 /// 先礼后兵地结束一个子进程。
-fn terminate_child(child: &mut Child, grace: Duration) {
+fn terminate_child(child: &mut Child, grace: Duration) -> std::io::Result<()> {
     let deadline = Instant::now() + grace;
     while child.try_wait().ok().flatten().is_none() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(25));
@@ -1358,14 +1660,23 @@ fn terminate_child(child: &mut Child, grace: Duration) {
     if child.try_wait().ok().flatten().is_none() {
         let _ = child.kill();
     }
-    let _ = child.wait();
+    child.wait().map(|_| ())
 }
 
 /// 回收上一次运行留下的代理进程。
 ///
-/// 应用崩溃或重启后 `runtime_slot` 是空的，只有 `ready.json` 还记着它的 pid：
-/// 不回收就会一直占着端口和内存，还带着旧的 token 与同一个本地 CA 在跑。
+/// 应用崩溃或重启后 `runtime_slot` 是空的，不回收就会一直占着端口和内存。
 pub fn reap_stale_proxy(root: &Path) {
+    let op = lock_operation();
+    reap_stale_proxy_locked(&op, root);
+}
+
+fn reap_stale_proxy_locked(_op: &OperationGuard, root: &Path) {
+    reap_stale_proxy_unlocked(root);
+}
+
+/// 不获取 `OPERATION` 的回收实现：仅由 `reap_stale_proxy_locked` 与 `cleanup_after_proxy_stop` 调用。
+fn reap_stale_proxy_unlocked(root: &Path) {
     let Ok(bytes) = fs::read(root.join("ready.json")) else {
         return;
     };
@@ -1386,8 +1697,19 @@ pub fn reap_stale_proxy(root: &Path) {
 }
 
 pub fn perform(action: &str) -> Result<ClaudeLocalResult> {
+    perform_with_capabilities(action).map(|(result, _)| result)
+}
+
+fn action_result(message: String) -> Result<(ClaudeLocalResult, crate::ClaudeLocalCapabilities)> {
+    let (status, capabilities) = status_with_capabilities()?;
+    Ok((ClaudeLocalResult { status, message }, capabilities))
+}
+
+pub fn perform_with_capabilities(
+    action: &str,
+) -> Result<(ClaudeLocalResult, crate::ClaudeLocalCapabilities)> {
     ensure!(
-        platform_supported(),
+        crate::capabilities::FULL_MODE_PLATFORM,
         "原版 Claude 本地模式目前仅支持 macOS 和 Windows"
     );
     ensure!(
@@ -1395,9 +1717,7 @@ pub fn perform(action: &str) -> Result<ClaudeLocalResult> {
             .contains(&action),
         "未知的 Claude 本地服务操作"
     );
-    let _guard = OPERATION
-        .try_lock()
-        .map_err(|_| anyhow::anyhow!("另一项 Claude 本地服务操作正在进行"))?;
+    let op = try_lock_operation()?;
     let config = host().load_config()?;
     let root = root_dir();
     let source = source_app();
@@ -1407,7 +1727,7 @@ pub fn perform(action: &str) -> Result<ClaudeLocalResult> {
             let port = runtime_status()
                 .map(|(port, _, _, _)| port)
                 .or_else(|| ready_port(&root));
-            stop_backend();
+            let _ = stop_proxy();
             // 先让 Claude 退出，再还原 profile：Claude 退出时还会回写自己的配置。
             let quit = port.map(quit_claude_with_proxy).transpose()?.unwrap_or(false);
             restore_real_profile(&profile_sets(), &root)?;
@@ -1434,6 +1754,7 @@ pub fn perform(action: &str) -> Result<ClaudeLocalResult> {
             trust_ca_machine(&root)?;
             #[cfg(not(windows))]
             bail!("本机根证书信任仅支持 Windows");
+            #[cfg(windows)]
             "本机根证书已信任，Cowork 虚拟机可以使用本地代理。".to_string()
         }
         "prepare" => {
@@ -1469,7 +1790,7 @@ pub fn perform(action: &str) -> Result<ClaudeLocalResult> {
             }
         }
         "launch" => {
-            let (msg, summary) = launch_claude_under_lock(&config, &root, &source)?;
+            let (msg, summary) = launch_claude_under_lock(&op, &config, &root, &source)?;
             sync_summary = summary;
             msg
         }
@@ -1486,10 +1807,7 @@ pub fn perform(action: &str) -> Result<ClaudeLocalResult> {
     if !sync_summary.is_empty() {
         message = format!("{sync_summary}{message}");
     }
-    Ok(ClaudeLocalResult {
-        status: status()?,
-        message,
-    })
+    action_result(message)
 }
 
 /// 自动接管检查结果。
@@ -1521,7 +1839,7 @@ pub fn try_takeover_unmanaged_desktop(ignored_pids: &[u32]) -> Result<TakeoverOu
     if pids.is_empty() || pids.iter().all(|pid| ignored_pids.contains(pid)) {
         return Ok(TakeoverOutcome::Idle);
     }
-    let Ok(_guard) = OPERATION.try_lock() else {
+    let Ok(op) = OPERATION.try_lock() else {
         return Ok(TakeoverOutcome::Idle);
     };
 
@@ -1579,7 +1897,7 @@ pub fn try_takeover_unmanaged_desktop(ignored_pids: &[u32]) -> Result<TakeoverOu
     if !gracefully_close_desktop_pids(&pids, Duration::from_secs(4))? {
         bail!("原版 Claude 未在 4 秒内退出，跳过本次自动接管");
     }
-    let (mut message, sync_summary) = launch_claude_under_lock(&config, &root, &source)?;
+    let (mut message, sync_summary) = launch_claude_under_lock(&op, &config, &root, &source)?;
     write_private(
         &root.join("launch.json"),
         &serde_json::to_vec(
@@ -1593,6 +1911,7 @@ pub fn try_takeover_unmanaged_desktop(ignored_pids: &[u32]) -> Result<TakeoverOu
 }
 
 fn launch_claude_under_lock(
+    op: &OperationGuard,
     config: &ClaudeLocalSettings,
     root: &Path,
     source: &Path,
@@ -1669,7 +1988,18 @@ fn launch_claude_under_lock(
         }
         let upstream = host().prepare_upstream(config)?;
         sync_model_compact_windows(root, config, &upstream);
-        let port = start_backend(root, &node, config, &upstream, None)?;
+        let port = start_backend(
+            op,
+            root,
+            &node,
+            config,
+            &upstream,
+            BackendLaunch {
+                port: None,
+                start_hash: config_hash(config),
+                platform: (),
+            },
+        )?;
         if let Err(error) = launch_original(
             source,
             root,
@@ -1680,7 +2010,7 @@ fn launch_claude_under_lock(
             config.three_p_mode,
             config.cowork,
         ) {
-            stop_backend();
+            let _ = stop_proxy();
             let _ = restore_real_profile(&profile_sets(), root);
             return Err(error);
         }
@@ -1690,7 +2020,7 @@ fn launch_claude_under_lock(
             "已通过本地兼容服务启动原版 Claude Desktop。".to_string()
         }
     } else {
-        stop_backend();
+        let _ = stop_proxy();
         // 切回 3p 前先恢复真实 profile（宿主重写 configLibrary 前，顺序不能反）。
         restore_real_profile(&profile_sets(), root)?;
         host().launch_three_p(source, root, config)?;
@@ -1702,6 +2032,15 @@ fn launch_claude_under_lock(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gateway_only_requires_linux_and_three_p() {
+        assert!(!gateway_only(false));
+        #[cfg(target_os = "linux")]
+        assert!(gateway_only(true));
+        #[cfg(not(target_os = "linux"))]
+        assert!(!gateway_only(true));
+    }
 
     #[test]
     fn upstream_web_proxy_prefers_inherited_then_system_and_only_http() {
@@ -1877,7 +2216,7 @@ mod tests {
         assert_eq!(friendly_model_name("gpt-image-2-4k"), "GPT Image 2 4k");
     }
 
-    /// mac 形状的单组 sets，与 `profile_sets_for(false, …)` 一致。
+    /// mac 形状的单组 sets，与 `profile_sets_for(ProfilePlatform::MacOs, …)` 一致。
     fn mac_sets_at(support: &Path) -> Vec<ProfileSet> {
         vec![ProfileSet {
             data: support.join("Claude"),
@@ -1982,9 +2321,9 @@ mod tests {
         let ready_file = directory.path().join("ready.json");
         let fixture = r#"
 const fs=require('node:fs'),http=require('node:http');
-const receipt={instanceId:'fixture',pid:process.pid,mode:'mock'};
+const receipt={instanceId:'fixture',pid:process.pid,mode:'mock',gatewayOnly:false};
 const server=http.createServer((req,res)=>{
-  const body=JSON.stringify({...receipt,instanceId:process.argv[2]});
+  const body=JSON.stringify({...receipt,instanceId:process.argv[2],gatewayOnly:process.argv[3]==='true'});
   res.writeHead(200,{'content-type':'application/json','content-length':Buffer.byteLength(body)});
   res.end(body);
 });
@@ -1993,11 +2332,15 @@ server.listen(0,'127.0.0.1',()=>{
   fs.writeFileSync(process.argv[1],JSON.stringify(receipt));
 });
 "#;
-        for identity in ["fixture", "stale-instance"] {
+        for (identity, mode) in [
+            ("fixture", "false"),
+            ("stale-instance", "false"),
+            ("fixture", "true"),
+        ] {
             let mut child = Command::new(&node)
                 .args(["-e", fixture])
                 .arg(&ready_file)
-                .arg(identity)
+                .args([identity, mode])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -2007,7 +2350,8 @@ server.listen(0,'127.0.0.1',()=>{
                 &mut child,
                 &ready_file,
                 "fixture",
-                if identity == "fixture" {
+                false,
+                if identity == "fixture" && mode == "false" {
                     Duration::from_secs(3)
                 } else {
                     Duration::from_millis(250)
@@ -2015,7 +2359,7 @@ server.listen(0,'127.0.0.1',()=>{
             );
             let _ = child.kill();
             let _ = child.wait();
-            if identity == "fixture" {
+            if identity == "fixture" && mode == "false" {
                 assert!(outcome.is_ok(), "当前进程和 HTTP 身份均匹配时应就绪");
             } else {
                 assert!(outcome.unwrap_err().to_string().contains("超时"));
@@ -2033,14 +2377,15 @@ server.listen(0,'127.0.0.1',()=>{
 
     #[test]
     fn ready_receipt_requires_current_process_instance_and_port() {
-        let valid = json!({"instanceId":"current","pid":123,"mode":"mock","port":49123});
-        assert_eq!(parse_ready(&valid, "current", 123), Some(49123));
-        assert_eq!(parse_ready(&valid, "old", 123), None);
-        assert_eq!(parse_ready(&valid, "current", 999), None);
+        let valid = json!({"instanceId":"current","pid":123,"mode":"mock","port":49123,"gatewayOnly":false});
+        assert_eq!(parse_ready(&valid, "current", 123, false), Some(49123));
+        assert_eq!(parse_ready(&valid, "current", 123, true), None);
+        assert_eq!(parse_ready(&valid, "old", 123, false), None);
+        assert_eq!(parse_ready(&valid, "current", 999, false), None);
         for port in [0, 65536] {
             let mut value = valid.clone();
             value["port"] = json!(port);
-            assert_eq!(parse_ready(&value, "current", 123), None);
+            assert_eq!(parse_ready(&value, "current", 123, false), None);
         }
     }
 
@@ -2529,11 +2874,42 @@ server.listen(0,'127.0.0.1',()=>{
         assert!(claude_pids_on_proxy("", 53514).is_empty());
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_profiles_use_default_and_custom_xdg_config() {
+        let base = crate::user_dirs::BaseDirs::new().unwrap();
+        let sets = profile_sets();
+        let expected = if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+            PathBuf::from(xdg)
+        } else {
+            base.home_dir().join(".config")
+        };
+        assert_eq!(sets.len(), 1);
+        assert_eq!(sets[0].data, expected.join("Claude"));
+        assert_eq!(sets[0].mode, sets[0].data);
+        assert_eq!(sets[0].three_p, expected.join("Claude-3p"));
+        if std::env::var_os("XDG_CONFIG_HOME").is_none() {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "backend::tests::linux_profiles_use_default_and_custom_xdg_config",
+                ])
+                .env("XDG_CONFIG_HOME", base.home_dir().join("custom config"))
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+        }
+    }
+
     #[test]
     fn profile_sets_cover_mac_and_windows_layouts() {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path().join("home");
-        let sets = profile_sets_for(false, &home, None, None);
+        let sets = profile_sets_for(ProfilePlatform::MacOs, &home);
         assert_eq!(sets.len(), 1);
         let support = home.join("Library/Application Support");
         assert_eq!(sets[0].data, support.join("Claude"));
@@ -2550,7 +2926,13 @@ server.listen(0,'127.0.0.1',()=>{
         ] {
             fs::create_dir_all(packages.join(name)).unwrap();
         }
-        let sets = profile_sets_for(true, &home, Some(&roaming), Some(&local));
+        let sets = profile_sets_for(
+            ProfilePlatform::Windows {
+                roaming: Some(&roaming),
+                local: Some(&local),
+            },
+            &home,
+        );
         assert_eq!(sets.len(), 3, "classic + 两组 packaged，Other 被忽略");
         assert_eq!(sets[0].data, roaming.join("Claude"));
         assert_eq!(sets[0].mode, local.join("Claude"));
@@ -2571,7 +2953,7 @@ server.listen(0,'127.0.0.1',()=>{
     fn desktop_config_paths_preserve_mac_order_and_dedupe() {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path().join("home");
-        let sets = profile_sets_for(false, &home, None, None);
+        let sets = profile_sets_for(ProfilePlatform::MacOs, &home);
         let support = home.join("Library/Application Support");
         assert_eq!(
             desktop_config_paths(&sets),
@@ -2585,7 +2967,13 @@ server.listen(0,'127.0.0.1',()=>{
         let roaming = temp.path().join("roaming");
         let local = temp.path().join("local");
         fs::create_dir_all(local.join("Packages").join("Claude_abc")).unwrap();
-        let sets = profile_sets_for(true, &home, Some(&roaming), Some(&local));
+        let sets = profile_sets_for(
+            ProfilePlatform::Windows {
+                roaming: Some(&roaming),
+                local: Some(&local),
+            },
+            &home,
+        );
         let paths = desktop_config_paths(&sets);
         assert_eq!(paths.len(), sets.len() * 3, "每组 data/mode/three_p 各一份");
         let mut sorted = paths.clone();
@@ -2601,7 +2989,13 @@ server.listen(0,'127.0.0.1',()=>{
         let roaming = temp.path().join("roaming");
         let local = temp.path().join("local");
         fs::create_dir_all(local.join("Packages").join("Claude_abc")).unwrap();
-        let sets = profile_sets_for(true, &home, Some(&roaming), Some(&local));
+        let sets = profile_sets_for(
+            ProfilePlatform::Windows {
+                roaming: Some(&roaming),
+                local: Some(&local),
+            },
+            &home,
+        );
         assert_eq!(sets.len(), 2, "classic + 一组 packaged");
         let root = temp.path().join("state");
         for set in &sets {
@@ -2663,7 +3057,13 @@ server.listen(0,'127.0.0.1',()=>{
         let roaming = temp.path().join("roaming");
         let local = temp.path().join("local");
         fs::create_dir_all(local.join("Packages").join("Claude_abc")).unwrap();
-        let sets = profile_sets_for(true, &home, Some(&roaming), Some(&local));
+        let sets = profile_sets_for(
+            ProfilePlatform::Windows {
+                roaming: Some(&roaming),
+                local: Some(&local),
+            },
+            &home,
+        );
         let root = temp.path().join("state");
         for set in &sets {
             fs::create_dir_all(set.three_p.parent().unwrap()).unwrap();
@@ -2711,7 +3111,13 @@ server.listen(0,'127.0.0.1',()=>{
         let home = temp.path().join("home");
         let roaming = temp.path().join("roaming");
         let local = temp.path().join("local");
-        let sets = profile_sets_for(true, &home, Some(&roaming), Some(&local));
+        let sets = profile_sets_for(
+            ProfilePlatform::Windows {
+                roaming: Some(&roaming),
+                local: Some(&local),
+            },
+            &home,
+        );
         let root = temp.path().join("state");
 
         apply_real_profile_one_p(&sets, &root).unwrap();
@@ -2792,7 +3198,13 @@ server.listen(0,'127.0.0.1',()=>{
         let roaming = temp.path().join("roaming");
         let local = temp.path().join("local");
         fs::create_dir_all(local.join("Packages").join("Claude_abc")).unwrap();
-        let sets = profile_sets_for(true, &home, Some(&roaming), Some(&local));
+        let sets = profile_sets_for(
+            ProfilePlatform::Windows {
+                roaming: Some(&roaming),
+                local: Some(&local),
+            },
+            &home,
+        );
         assert_eq!(sets.len(), 2);
         let root = temp.path().join("state");
         fs::create_dir_all(&root).unwrap();
