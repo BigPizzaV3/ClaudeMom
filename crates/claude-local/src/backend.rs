@@ -9,6 +9,8 @@ use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Mutex, OnceLock};
+#[cfg(target_os = "linux")]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -18,7 +20,11 @@ use sha2::{Digest, Sha256};
 
 use crate::host::{Upstream, host};
 use crate::settings::ClaudeLocalSettings;
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(any(not(target_os = "linux"), test))]
 mod full_mode;
+#[cfg(not(target_os = "linux"))]
 use full_mode::desktop::{
     ca_trusted, executable, gracefully_close_desktop_pids, is_our_proxy, launch_original,
     prepare_dictation, quit_claude_with_proxy, ready_port, reap_orphan_proxies, recorded_data_dir,
@@ -27,6 +33,7 @@ use full_mode::desktop::{
 };
 #[cfg(windows)]
 use full_mode::desktop::{ca_trusted_machine, trust_ca_machine};
+#[cfg(not(target_os = "linux"))]
 use full_mode::remove_managed_egress_config_libraries;
 #[cfg(test)]
 use full_mode::{
@@ -37,6 +44,7 @@ use full_mode::{
     set_node_proxy_environment, switch_state_path, sync_quick_write_preference,
     via_launch_services, write_model_compact_windows,
 };
+#[cfg(any(not(target_os = "linux"), test))]
 use full_mode::{
     TEMPLATE_ASSETS, ca_ready, has_managed_desktop, is_managed_gateway_library, prepare_ca,
     processes_use_proxy, remove_unlisted, restore_real_profile, resume_port, template_versions,
@@ -44,11 +52,15 @@ use full_mode::{
 };
 
 const HEALTH_PATH: &str = "/__codex_claude_local/health";
+#[cfg(not(target_os = "linux"))]
 const REMOTE_INFO_PATH: &str = "/__codex_claude_local/remote";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const START_TIMEOUT: Duration = Duration::from_secs(12);
+#[cfg(not(target_os = "linux"))]
 const DICTATION_PREPARE_TIMEOUT: Duration = Duration::from_secs(90);
 static OPERATION: Mutex<()> = Mutex::new(());
+#[cfg(target_os = "linux")]
+static PREPARING_EXIT: AtomicBool = AtomicBool::new(false);
 
 type OperationGuard = std::sync::MutexGuard<'static, ()>;
 
@@ -62,6 +74,7 @@ fn try_lock_operation() -> Result<OperationGuard> {
         .map_err(|_| anyhow::anyhow!("另一项 Claude 本地服务操作正在进行"))
 }
 
+#[cfg(any(not(target_os = "linux"), test))]
 fn all_assets() -> impl Iterator<Item = &'static (&'static str, &'static [u8])> {
     GATEWAY_ASSETS
         .iter()
@@ -88,6 +101,7 @@ pub(crate) const GATEWAY_ASSETS: &[(&str, &[u8])] = &[
     ("responses.mjs", include_bytes!("../runtime/responses.mjs")),
 ];
 
+#[cfg(any(not(target_os = "linux"), test))]
 const FULL_MODE_ONLY_ASSETS: &[(&str, &[u8])] = &[
     (
         "page-shim.js",
@@ -220,7 +234,14 @@ pub struct ClaudeLocalResult {
     pub message: String,
 }
 
+#[cfg(target_os = "linux")]
+type PlatformLaunch = linux::GatewayLaunch;
+#[cfg(not(target_os = "linux"))]
 type PlatformLaunch = ();
+
+#[cfg(target_os = "linux")]
+type PlatformRuntime = linux::ProxyLease;
+#[cfg(not(target_os = "linux"))]
 type PlatformRuntime = ();
 
 struct BackendLaunch {
@@ -235,6 +256,7 @@ struct BackendRuntime {
     port: u16,
     instance_id: String,
     config_hash: String,
+    #[cfg(not(target_os = "linux"))]
     gateway_token: String,
     gateway_only: bool,
     platform: PlatformRuntime,
@@ -249,6 +271,7 @@ pub(crate) fn root_dir() -> PathBuf {
     host().state_dir().join("claude-local")
 }
 
+#[cfg(not(target_os = "linux"))]
 fn home_dir() -> PathBuf {
     crate::user_dirs::BaseDirs::new()
         .map(|base| base.home_dir().to_path_buf())
@@ -256,6 +279,7 @@ fn home_dir() -> PathBuf {
 }
 
 /// 原版 Claude 本地模式支持的平台：macOS 与 Windows。
+#[cfg(not(target_os = "linux"))]
 fn platform_supported() -> bool {
     crate::capabilities::FULL_MODE_PLATFORM
 }
@@ -284,7 +308,7 @@ fn source_app() -> PathBuf {
     resolved
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
 fn source_app() -> PathBuf {
     let system = PathBuf::from("/Applications/Claude.app");
     if system.is_dir() {
@@ -295,6 +319,7 @@ fn source_app() -> PathBuf {
 }
 
 /// 官方应用自带的页面资源目录：macOS 在应用包内，Windows 在 exe 旁边的 `resources/`。
+#[cfg(not(target_os = "linux"))]
 fn desktop_resources(source: &Path) -> PathBuf {
     if cfg!(windows) {
         source
@@ -321,16 +346,19 @@ pub fn private_dir(path: &Path) -> Result<()> {
 /// Desktop 左侧的会话列表存在真实 Claude profile 里，Codex++ 与 ClaudeMom 共用同一份；会话记录也必须共用，
 /// 否则在一个程序里建的会话到另一个里打不开（一直显示「此页面加载时间比平时更长」）。
 /// 所以放在两个程序的状态目录之外；拿不到家目录时退回各自状态目录里的旧位置。
+#[cfg(any(not(target_os = "linux"), test))]
 fn full_code_dir(root: &Path) -> PathBuf {
     shared_full_code_dir().unwrap_or_else(|| root.join("claude-code"))
 }
 
+#[cfg(any(not(target_os = "linux"), test))]
 fn shared_full_code_dir() -> Option<PathBuf> {
     crate::user_dirs::BaseDirs::new()
         .map(|dirs| dirs.home_dir().join(".claude-desktop-local").join("claude-code"))
 }
 
 /// 这次启动 Code 页签是否和命令行共用 `~/.claude`。
+#[cfg(not(target_os = "linux"))]
 fn code_share_home(config: &ClaudeLocalSettings) -> bool {
     config
         .code_share_home
@@ -338,6 +366,7 @@ fn code_share_home(config: &ClaudeLocalSettings) -> bool {
 }
 
 /// 完整功能模式的会话记录在哪些配置目录里找（会话同步用）：共用时就是 `~/.claude`。
+#[cfg(not(target_os = "linux"))]
 fn full_mode_code_dirs(root: &Path, config: &ClaudeLocalSettings) -> Vec<PathBuf> {
     let home = home_dir().join(".claude");
     if code_share_home(config) {
@@ -417,6 +446,7 @@ fn gateway_config_entry(port: u16, upstream: &Upstream) -> Value {
 /// 写本程序的第三方模式配置。调用前 `apply_real_profile(.., "3p")` 已把原有的 configLibrary 挪开。
 /// 先写配置、最后写带标记的 `_meta.json`：中途失败时目录里没有 meta，Claude 不会用它；
 /// 这次新建的目录失败时直接删掉，不留来历不明的空目录。
+#[cfg(any(not(target_os = "linux"), test))]
 fn write_gateway_library(sets: &[ProfileSet], entry: &Value) -> Result<()> {
     let meta = serde_json::to_vec_pretty(&gateway_meta())?;
     let entry = serde_json::to_vec_pretty(entry)?;
@@ -571,6 +601,13 @@ fn write_assets(
     Ok(())
 }
 
+/// Linux 3p 仅安装代理使用的 JS 模块，不展开录制模板、词表和内置扩展。
+#[cfg(target_os = "linux")]
+fn install_gateway_assets(root: &Path) -> Result<()> {
+    write_assets(root, GATEWAY_ASSETS.iter())
+}
+
+#[cfg(any(not(target_os = "linux"), test))]
 fn install_assets(root: &Path) -> Result<()> {
     write_assets(root, all_assets())?;
     // 信任标记：代理据此确认旁边的 mock/ 是我们安装的内嵌模板（而非来路不明的数据）。
@@ -695,6 +732,12 @@ fn in_own_session(own: Option<u32>, process: Option<u32>) -> bool {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn claude_processes() -> Result<String> {
+    linux::listing()
+}
+
+#[cfg(not(target_os = "linux"))]
 fn claude_processes() -> Result<String> {
     #[cfg(target_os = "macos")]
     {
@@ -783,7 +826,7 @@ fn version(source: &Path) -> String {
     resolved
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn version(_source: &Path) -> String {
     String::new()
 }
@@ -798,7 +841,11 @@ fn assets_digest() -> &'static str {
     static DIGEST: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     DIGEST.get_or_init(|| {
         let mut hasher = Sha256::new();
-        for (name, contents) in all_assets() {
+        #[cfg(target_os = "linux")]
+        let assets = GATEWAY_ASSETS.iter();
+        #[cfg(not(target_os = "linux"))]
+        let assets = all_assets();
+        for (name, contents) in assets {
             hasher.update(name.as_bytes());
             hasher.update((contents.len() as u64).to_le_bytes());
             hasher.update(contents);
@@ -807,6 +854,7 @@ fn assets_digest() -> &'static str {
     })
 }
 
+#[cfg(not(target_os = "linux"))]
 fn config_hash(config: &ClaudeLocalSettings) -> String {
     hash_with_desktop(
         config,
@@ -954,6 +1002,7 @@ fn validate_model(config: &mut ClaudeLocalSettings) -> Result<()> {
     Ok(())
 }
 
+#[cfg(any(not(target_os = "linux"), test))]
 fn validate_config(mut config: ClaudeLocalSettings) -> Result<ClaudeLocalSettings> {
     validate_model(&mut config)?;
     if config.force_background_mode {
@@ -977,6 +1026,12 @@ pub fn resume_attached_proxy() -> Result<Option<u16>> {
     resume_attached_proxy_locked(&op)
 }
 
+#[cfg(target_os = "linux")]
+fn resume_attached_proxy_locked(op: &OperationGuard) -> Result<Option<u16>> {
+    linux::resume_locked(op)
+}
+
+#[cfg(not(target_os = "linux"))]
 fn resume_attached_proxy_locked(op: &OperationGuard) -> Result<Option<u16>> {
     if !crate::capabilities::FULL_MODE_PLATFORM {
         return Ok(None);
@@ -1050,6 +1105,13 @@ fn read_health(port: u16) -> Result<Value> {
 }
 
 /// 读取当前运行中本地服务的手机遥控配对信息（端口、一次性配对链接、在线环境与会话列表）。
+#[cfg(target_os = "linux")]
+pub fn remote_info() -> Result<Value> {
+    Ok(json!({ "enabled": false, "running": false }))
+}
+
+/// 读取当前运行中本地服务的手机遥控配对信息（端口、一次性配对链接、在线环境与会话列表）。
+#[cfg(not(target_os = "linux"))]
 pub fn remote_info() -> Result<Value> {
     let info = {
         let mut slot = runtime_slot()
@@ -1130,6 +1192,16 @@ struct PlatformStatus {
     warning: Option<String>,
 }
 
+#[cfg(target_os = "linux")]
+fn collect_platform_status(
+    root: &Path,
+    _config: &ClaudeLocalSettings,
+    _port: Option<u16>,
+) -> Result<PlatformStatus> {
+    linux::inspect_status(root)
+}
+
+#[cfg(not(target_os = "linux"))]
 fn collect_platform_status(
     root: &Path,
     config: &ClaudeLocalSettings,
@@ -1289,10 +1361,22 @@ pub fn configure_patch(
     status_with_capabilities()
 }
 
+#[cfg(target_os = "linux")]
+fn save_config_value(op: &OperationGuard, config: ClaudeLocalSettings) -> Result<()> {
+    linux::save_config(op, config)
+}
+
+#[cfg(not(target_os = "linux"))]
 fn save_config_value(_op: &OperationGuard, config: ClaudeLocalSettings) -> Result<()> {
     host().save_config(&validate_config(config)?)
 }
 
+#[cfg(target_os = "linux")]
+fn save_config_patch(op: &OperationGuard, patch: serde_json::Map<String, Value>) -> Result<()> {
+    linux::save_config_patch(op, patch)
+}
+
+#[cfg(not(target_os = "linux"))]
 fn save_config_patch(_op: &OperationGuard, patch: serde_json::Map<String, Value>) -> Result<()> {
     let config = merge_config_patch(&host().load_config()?, patch)?;
     host().save_config(&validate_config(config)?)
@@ -1340,11 +1424,23 @@ fn gateway_only(three_p_mode: bool) -> bool {
     cfg!(target_os = "linux") && three_p_mode
 }
 
+#[cfg(target_os = "linux")]
+fn reusable_backend_port(_start_hash: &str, _preferred_port: Option<u16>) -> Option<u16> {
+    None
+}
+
+#[cfg(not(target_os = "linux"))]
 fn reusable_backend_port(start_hash: &str, preferred_port: Option<u16>) -> Option<u16> {
     let (port, _, hash, _) = runtime_status()?;
     (hash == start_hash && preferred_port.is_none_or(|preferred| preferred == port)).then_some(port)
 }
 
+#[cfg(target_os = "linux")]
+fn prepare_backend_launch(_config: &ClaudeLocalSettings) -> Result<()> {
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
 fn prepare_backend_launch(config: &ClaudeLocalSettings) -> Result<()> {
     // 本地听写的转写走宿主的听写服务（它写 dictation-helper.json 凭据），开着原生听写时先确保它在线。
     if config.voice_input {
@@ -1355,6 +1451,21 @@ fn prepare_backend_launch(config: &ClaudeLocalSettings) -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+fn configure_backend_command(
+    command: &mut Command,
+    _root: &Path,
+    _config: &ClaudeLocalSettings,
+    instance: uuid::Uuid,
+    platform: &PlatformLaunch,
+) {
+    command
+        .env_remove("NODE_OPTIONS")
+        .arg(linux::proxy_instance_flag(instance))
+        .env("CLAUDE_LOCAL_GATEWAY_CLIENT_TOKEN", &platform.client_token);
+}
+
+#[cfg(not(target_os = "linux"))]
 fn configure_backend_command(
     command: &mut Command,
     root: &Path,
@@ -1436,6 +1547,17 @@ fn configure_backend_command(
     }
 }
 
+#[cfg(target_os = "linux")]
+fn finalize_backend_launch(
+    platform: PlatformLaunch,
+    instance: uuid::Uuid,
+    pid: u32,
+) -> Result<PlatformRuntime> {
+    platform.lease.record(instance, pid)?;
+    Ok(platform.lease)
+}
+
+#[cfg(not(target_os = "linux"))]
 fn finalize_backend_launch(
     _platform: PlatformLaunch,
     _instance: uuid::Uuid,
@@ -1444,11 +1566,22 @@ fn finalize_backend_launch(
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+fn finish_proxy_stop(platform: PlatformRuntime, exited: std::io::Result<()>) -> Result<()> {
+    exited?;
+    platform.clear_receipt()
+}
+
+#[cfg(not(target_os = "linux"))]
 fn finish_proxy_stop(_platform: PlatformRuntime, exited: std::io::Result<()>) -> Result<()> {
     let _ = exited;
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+fn cleanup_after_proxy_stop() {}
+
+#[cfg(not(target_os = "linux"))]
 fn cleanup_after_proxy_stop() {
     let root = root_dir();
     reap_stale_proxy_unlocked(&root);
@@ -1544,6 +1677,7 @@ fn start_backend(
                 port,
                 instance_id: instance.to_string(),
                 config_hash: launch.start_hash,
+                #[cfg(not(target_os = "linux"))]
                 gateway_token: upstream.token.clone(),
                 gateway_only,
                 platform,
@@ -1615,8 +1749,15 @@ fn scrub_desktop_env(command: &mut Command) {
     }
 }
 
+/// Linux 的 Desktop 启动必须经过可恢复的 3p 事务。
+#[cfg(target_os = "linux")]
+pub fn launch_claude(_source: &Path, _configure: impl FnOnce(&mut Command)) -> Result<()> {
+    bail!("Linux 必须通过 3p Profile 事务启动 Claude Desktop")
+}
+
 /// 宿主自己的启动方式（Codex++ 的 3p 模式）用：清掉会干扰 Electron / 内置 Claude Code 的继承变量，
 /// 按宿主的设置补参数和环境后，以分离进程启动原版 Claude Desktop。
+#[cfg(not(target_os = "linux"))]
 pub fn launch_claude(source: &Path, configure: impl FnOnce(&mut Command)) -> Result<()> {
     let mut command = hidden_command(executable(source));
     scrub_desktop_env(&mut command);
@@ -1629,6 +1770,17 @@ pub fn stop_backend() {
     stop_backend_locked(&op);
 }
 
+#[cfg(target_os = "linux")]
+fn stop_backend_locked(op: &OperationGuard) {
+    if let Err(error) = linux::stop_locked(op) {
+        crate::host::diagnostic(
+            "claude_local.stop_failed",
+            json!({ "message": format!("{error:#}") }),
+        );
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
 fn stop_backend_locked(_op: &OperationGuard) {
     let _ = stop_proxy();
 }
@@ -1650,11 +1802,53 @@ fn stop_proxy() -> Result<bool> {
     Ok(stopped)
 }
 
+#[cfg(not(target_os = "linux"))]
 pub fn shutdown_on_exit() {
     let _ = stop_proxy();
     if let Ok(_op) = OPERATION.try_lock() {
         let _ = remove_managed_egress_config_libraries(&profile_sets());
     }
+}
+
+#[cfg(target_os = "linux")]
+pub fn shutdown_on_exit() {
+    if let Err(error) = shutdown() {
+        crate::host::diagnostic(
+            "claude_local.shutdown_failed",
+            json!({ "message": format!("{error:#}") }),
+        );
+    }
+}
+
+/// 退出前恢复本宿主的 Profile 并回收网关。
+#[cfg(target_os = "linux")]
+pub fn shutdown() -> Result<()> {
+    // 先挡住排队中的重连；拿到锁后再置位，避免前一个失败的退出操作清除标记。
+    PREPARING_EXIT.store(true, Ordering::SeqCst);
+    let op = lock_operation();
+    PREPARING_EXIT.store(true, Ordering::SeqCst);
+    struct ResetOnFailure(bool);
+    impl Drop for ResetOnFailure {
+        fn drop(&mut self) {
+            if self.0 {
+                PREPARING_EXIT.store(false, Ordering::SeqCst);
+            }
+        }
+    }
+    let mut reset = ResetOnFailure(true);
+    linux::shutdown_locked(&op)?;
+    reset.0 = false;
+    Ok(())
+}
+
+/// Linux 退出前恢复失败且用户确认「仍然退出」时：阻止后续自动重连，只停掉本实例持有的代理进程，
+/// 保留磁盘上的事务日志以便下次启动继续恢复。
+#[cfg(target_os = "linux")]
+pub fn release_proxy_on_exit() {
+    PREPARING_EXIT.store(true, Ordering::SeqCst);
+    let _op = lock_operation();
+    PREPARING_EXIT.store(true, Ordering::SeqCst);
+    let _ = stop_proxy();
 }
 
 /// 先礼后兵地结束一个子进程。
@@ -1677,11 +1871,23 @@ pub fn reap_stale_proxy(root: &Path) {
     reap_stale_proxy_locked(&op, root);
 }
 
+#[cfg(target_os = "linux")]
+fn reap_stale_proxy_locked(_op: &OperationGuard, root: &Path) {
+    if let Err(error) = linux::reap_orphan_proxies(root) {
+        crate::host::diagnostic(
+            "claude_local.reap_failed",
+            json!({ "message": format!("{error:#}") }),
+        );
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
 fn reap_stale_proxy_locked(_op: &OperationGuard, root: &Path) {
     reap_stale_proxy_unlocked(root);
 }
 
 /// 不获取 `OPERATION` 的回收实现：仅由 `reap_stale_proxy_locked` 与 `cleanup_after_proxy_stop` 调用。
+#[cfg(not(target_os = "linux"))]
 fn reap_stale_proxy_unlocked(root: &Path) {
     let Ok(bytes) = fs::read(root.join("ready.json")) else {
         return;
@@ -1711,6 +1917,19 @@ fn action_result(message: String) -> Result<(ClaudeLocalResult, crate::ClaudeLoc
     Ok((ClaudeLocalResult { status, message }, capabilities))
 }
 
+#[cfg(target_os = "linux")]
+pub fn perform_with_capabilities(
+    action: &str,
+) -> Result<(ClaudeLocalResult, crate::ClaudeLocalCapabilities)> {
+    // 先拒绝平台不支持的操作，再取锁或访问宿主。
+    if action != "launch" {
+        crate::capabilities::check_linux_action(action, None)?;
+    }
+    let op = try_lock_operation()?;
+    linux::perform_locked(&op, action)
+}
+
+#[cfg(not(target_os = "linux"))]
 pub fn perform_with_capabilities(
     action: &str,
 ) -> Result<(ClaudeLocalResult, crate::ClaudeLocalCapabilities)> {
@@ -1829,6 +2048,14 @@ pub enum TakeoverOutcome {
 
 /// 后台轮询入口：发现用户直接启动的未接管官方 Claude Desktop 时，校验前置条件就绪后优雅关闭并重拉接管。
 /// `ignored_pids` 用于冷却期内跳过刚处理失败或前置未就绪的同一批 PID，避免死循环。
+#[cfg(target_os = "linux")]
+pub fn try_takeover_unmanaged_desktop(_ignored_pids: &[u32]) -> Result<TakeoverOutcome> {
+    Ok(TakeoverOutcome::Idle)
+}
+
+/// 后台轮询入口：发现用户直接启动的未接管官方 Claude Desktop 时，校验前置条件就绪后优雅关闭并重拉接管。
+/// `ignored_pids` 用于冷却期内跳过刚处理失败或前置未就绪的同一批 PID，避免死循环。
+#[cfg(not(target_os = "linux"))]
 pub fn try_takeover_unmanaged_desktop(ignored_pids: &[u32]) -> Result<TakeoverOutcome> {
     if !platform_supported() {
         return Ok(TakeoverOutcome::Idle);
@@ -1916,6 +2143,7 @@ pub fn try_takeover_unmanaged_desktop(ignored_pids: &[u32]) -> Result<TakeoverOu
     Ok(TakeoverOutcome::TakenOver { pids, message })
 }
 
+#[cfg(not(target_os = "linux"))]
 fn launch_claude_under_lock(
     op: &OperationGuard,
     config: &ClaudeLocalSettings,

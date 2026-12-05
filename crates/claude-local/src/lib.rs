@@ -33,6 +33,8 @@ pub use backend::{
     status_with_capabilities, stop_backend, try_takeover_unmanaged_desktop,
 };
 #[cfg(target_os = "linux")]
+pub use backend::{release_proxy_on_exit, shutdown};
+#[cfg(target_os = "linux")]
 pub use capabilities::normalize_linux_settings;
 pub use capabilities::ClaudeLocalCapabilities;
 pub use host::{Host, Upstream, install_host};
