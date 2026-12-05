@@ -333,3 +333,7 @@ button.cm-update-chip:hover { background: var(--cm-accent); color: #fff; }
 .cm-remote-qr { width: 132px; height: 132px; flex: 0 0 auto; border-radius: 10px; border: 1px solid var(--cm-line); background: #fff; }
 .cm-remote-meta { flex: 1 1 220px; min-width: 0; display: flex; flex-direction: column; gap: 8px; }
 .cm-remote-link { display: block; font-size: 12px; padding: 6px 8px; border-radius: 8px; border: 1px solid var(--cm-line); background: var(--cm-bg); word-break: break-all; user-select: all; }
+
+/* Linux 由 GTK 原生标题栏负责窗口拖动。 */
+.cm-linux .cm-side-head { padding-inline: 14px; }
+.cm-linux .cm-toolbar, .cm-linux .cm-side-head { cursor: default; }

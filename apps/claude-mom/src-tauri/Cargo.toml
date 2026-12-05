@@ -17,7 +17,7 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
-claude-local = { path = "../../../crates/claude-local", features = ["dictation"] }
+claude-local = { path = "../../../crates/claude-local" }
 directories.workspace = true
 reqwest.workspace = true
 rusqlite.workspace = true
@@ -33,6 +33,9 @@ uuid.workspace = true
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
+
+[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
+claude-local = { path = "../../../crates/claude-local", features = ["dictation"] }
 
 [dev-dependencies]
 # 测试程序在 main 之前进家目录沙箱（claude_local::test_sandbox），不碰用户的真实目录。

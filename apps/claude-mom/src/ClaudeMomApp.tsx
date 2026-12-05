@@ -3,9 +3,18 @@ import { listen } from "@tauri-apps/api/event";
 import { ask, open } from "@tauri-apps/plugin-dialog";
 import { Check, ChevronDown, Copy, Download, Eye, EyeOff, FolderOpen, Loader2, PackagePlus, Play, Plus, Puzzle, RefreshCw, Server, ShieldCheck, SlidersHorizontal, Smartphone, Square, Star, Trash2, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { API_FORMAT_LABELS, IMPORT_SOURCES, SOURCE_LABELS, WINDOW_PRESETS, claudeState, compareVersions, configInputText, configValues, emptyProfile, extensionRuntimeNote, formatWindow, hostOf, isOk, localizedText, modelLabel, normalizeModels, profileProblem, setupSteps, type ApiFormat, type AutostartStatus, type ClaudeConfig, type ClaudeStatus, type CommandResult, type ExtensionConfigField, type ExtensionInfo, type MarketEntry, type RemoteControlInfo, type UpstreamBook, type UpstreamModel, type UpstreamProfile, templateLabel } from "./model";
+import {
+  API_FORMAT_LABELS, claudeState, compareVersions, configInputText, configValues,
+  desktopLaunchReady, emptyProfile, extensionRuntimeNote, extensionsPage, formatWindow, hostOf,
+  IMPORT_SOURCES, isOk, LINUX_MODE_LABEL, localizedText, modelLabel,
+  normalizeModels, platformForStatus, profileProblem, settingsVisibility, setupSteps,
+  showStatusWarning, SOURCE_LABELS, templateLabel, WINDOW_PRESETS, type ApiFormat,
+  type AutostartStatus, type ClaudeConfig, type ClaudeStatus, type CommandResult,
+  type ExtensionConfigField, type ExtensionInfo, type MarketEntry, type RemoteControlInfo,
+  type UpstreamBook, type UpstreamModel, type UpstreamProfile,
+} from "./model";
 import { qrSvgData } from "./qr";
-import { checkForUpdate, currentVersion, installUpdate, type UpdateState } from "./updates";
+import { checkForUpdate, currentVersion, installUpdate, supportsUpdates, type UpdateState } from "./updates";
 
 type Tab = "upstream" | "claude" | "extensions";
 type Notice = { text: string; tone: "ok" | "error" } | null;
@@ -33,18 +42,28 @@ export function ClaudeMomApp() {
   const [version, setVersion] = useState("");
   const [update, setUpdate] = useState<UpdateState>({ phase: "idle" });
 
+  const [hostPlatform, setHostPlatform] = useState<string>();
+  useEffect(() => {
+    void invoke<string>("claude_mom_platform").then(setHostPlatform).catch((cause) => say(errorText(cause), "error"));
+  }, []);
+  const platform = platformForStatus(hostPlatform, status);
+  const fullMode = status?.capabilities?.supportsOneP ?? true;
+  const updatesEnabled = supportsUpdates(platform);
+  useEffect(() => { void currentVersion().then(setVersion); }, []);
+
   // 启动时静默查一次更新：只在有新版本时提示，查不到（离线、限流）不打扰。
   useEffect(() => {
-    void currentVersion().then(setVersion);
+    if (!updatesEnabled) return;
     const timer = setTimeout(() => {
       void checkForUpdate().then((result) => {
         if (result.phase === "available") setUpdate(result);
       });
     }, 5000);
     return () => clearTimeout(timer);
-  }, []);
+  }, [updatesEnabled]);
 
   const runUpdateCheck = async () => {
+    if (!updatesEnabled) return;
     setUpdate({ phase: "checking" });
     const result = await checkForUpdate();
     setUpdate(result);
@@ -52,7 +71,7 @@ export function ClaudeMomApp() {
   };
 
   const runInstall = async () => {
-    if (update.phase !== "available") return;
+    if (!updatesEnabled || update.phase !== "available") return;
     const { update: pending, version: target } = update;
     setUpdate({ phase: "downloading", version: target, percent: null });
     try {
@@ -82,7 +101,7 @@ export function ClaudeMomApp() {
     }
   }, []);
 
-  // 启动：读上游（同时切到完整功能模式、把选中的上游交给本地服务），再读 Claude 状态。
+  // 启动：先读上游列表，再读 Claude 状态与平台能力。
   useEffect(() => {
     void (async () => {
       try {
@@ -98,6 +117,7 @@ export function ClaudeMomApp() {
 
   // 后台自动接管触发后立刻刷新状态。
   useEffect(() => {
+    if (!platform || platform === "linux" || !fullMode) return;
     let disposed = false;
     let unlisten: (() => void) | null = null;
     void listen("claude-local-changed", () => {
@@ -112,14 +132,14 @@ export function ClaudeMomApp() {
       disposed = true;
       unlisten?.();
     };
-  }, [refreshStatus]);
+  }, [fullMode, platform, refreshStatus]);
 
   // Claude 开着或本地服务在跑时每 3 秒刷新一次状态；闲着不轮询（检测要查进程和证书）。
   useEffect(() => {
-    if ((!status?.running && !status?.claudeRunning) || busy) return;
+    if ((!status?.running && !status?.claudeRunning && !status?.localProcess && !status?.pendingProfileRestore) || busy) return;
     const timer = setInterval(() => void refreshStatus(), 3000);
     return () => clearInterval(timer);
-  }, [status?.running, status?.claudeRunning, busy, refreshStatus]);
+  }, [status?.running, status?.claudeRunning, status?.localProcess, status?.pendingProfileRestore, busy, refreshStatus]);
 
   /** 同一时间只做一件事；结束后刷新状态。 */
   const run = async <T,>(label: string, task: () => Promise<T>): Promise<T | undefined> => {
@@ -140,15 +160,14 @@ export function ClaudeMomApp() {
   const claudeAction = (action: ClaudeAction) =>
     run(action, async () => {
       const result = await invoke<CommandResult<ClaudeStatus>>("claude_local_action", { action });
-      if (isOk(result)) setStatus(result);
+      if (typeof result.supported === "boolean") setStatus(result);
       say(result.message, isOk(result) ? "ok" : "error");
     });
 
   const configure = (patch: Partial<ClaudeConfig>) =>
     run("configure", async () => {
       if (!status) return;
-      const config = { ...status.config, ...patch, enabled: true };
-      const result = await invoke<CommandResult<ClaudeStatus>>("claude_local_configure", { config });
+      const result = await invoke<CommandResult<ClaudeStatus>>("claude_local_configure_patch", { patch });
       if (isOk(result)) setStatus(result);
       else say(result.message, "error");
     });
@@ -225,8 +244,11 @@ export function ClaudeMomApp() {
 
   const state = claudeState(status, busy === "launch" || busy === "stop" ? busy : null);
   const steps = setupSteps(status, active);
-  const canLaunch = Boolean(status?.supported && status.nodeAvailable && (status.caTrusted || status.config.threePMode) && active && !profileProblem(active));
-  const showStop = Boolean(status?.running || status?.localProcess);
+  const extensions = extensionsPage(platform, status?.capabilities?.supportsExtensions);
+  const nativeTitlebar = platform === "linux";
+  const dragRegion = nativeTitlebar ? undefined : true;
+  const canLaunch = Boolean(desktopLaunchReady(status) && active && !profileProblem(active));
+  const showStop = Boolean(status?.running || status?.localProcess || status?.pendingProfileRestore) && !status?.capabilities?.profileBlocked;
 
   const upstreamList = (
     <div className="cm-sublist">
@@ -275,9 +297,9 @@ export function ClaudeMomApp() {
   ];
 
   return (
-    <div className="cm-shell">
+    <div className={nativeTitlebar ? "cm-shell cm-linux" : "cm-shell"}>
       <aside className="cm-side">
-        <div className="cm-side-head" data-tauri-drag-region>
+        <div className="cm-side-head" data-tauri-drag-region={dragRegion}>
           <span className="cm-brand">ClaudeMom</span>
         </div>
         <nav className="cm-nav" aria-label="页面">
@@ -289,8 +311,9 @@ export function ClaudeMomApp() {
         </nav>
         <div className="cm-side-foot">
           <span>ClaudeMom {version}</span>
+          {!fullMode ? <span>{LINUX_MODE_LABEL}</span> : null}
           {status?.version ? <span>Claude {status.version}</span> : null}
-          {update.phase === "available" ? (
+          {updatesEnabled && (update.phase === "available" ? (
             <button className="cm-update-chip" onClick={() => void runInstall()} type="button">更新到 {update.version}</button>
           ) : update.phase === "downloading" ? (
             <span className="cm-update-chip">正在更新{update.percent != null ? ` · ${update.percent}%` : "…"}</span>
@@ -298,14 +321,14 @@ export function ClaudeMomApp() {
             <button className="cm-link" disabled={update.phase === "checking"} onClick={() => void runUpdateCheck()} type="button">
               {update.phase === "checking" ? "检查中…" : update.phase === "latest" ? "已是最新" : "检查更新"}
             </button>
-          )}
+          ))}
         </div>
       </aside>
 
       <main className="cm-main">
-        <header className="cm-toolbar" data-tauri-drag-region>
+        <header className="cm-toolbar" data-tauri-drag-region={dragRegion}>
           <span className="cm-dot" data-tone={state.tone} />
-          <div className="cm-toolbar-text" data-tauri-drag-region>
+          <div className="cm-toolbar-text" data-tauri-drag-region={dragRegion}>
             <strong>{state.text}</strong>
             <span>
               {!status?.supported && status ? "需要先安装官方 Claude Desktop" : active ? `当前上游：${active.name} · ${active.model ? modelLabel(active, active.model) : "未选模型"}` : "还没有上游"}
@@ -318,7 +341,7 @@ export function ClaudeMomApp() {
             {showStop ? (
               <button className="cm-btn" disabled={busy !== null} onClick={() => void claudeAction("stop")} type="button"><Square />停止</button>
             ) : null}
-            <button className="cm-btn cm-btn-primary" disabled={busy !== null || !canLaunch || Boolean(status?.claudeRunning)} onClick={() => void claudeAction("launch")} title={status?.claudeRunning ? "先完全退出 Claude 再启动" : undefined} type="button">
+            <button className="cm-btn cm-btn-primary" disabled={busy !== null || !canLaunch || Boolean(status?.claudeRunning)} onClick={() => void claudeAction("launch")} title={status?.capabilities?.profileBlocked ? "Claude 配置正被占用或暂不可用" : status?.claudeRunning ? "先完全退出 Claude 再启动" : undefined} type="button">
               {busy === "launch" ? <Loader2 className="cm-spin" /> : <Play />}启动 Claude
             </button>
           </div>
@@ -337,7 +360,8 @@ export function ClaudeMomApp() {
               </div>
             ))}
             {status?.needsRestart ? <div className="cm-banner" data-tone="info"><span>设置变了：完全退出 Claude 后重新启动生效。</span></div> : null}
-            {status?.warning && !steps.length ? <div className="cm-banner"><span>{status.warning}</span></div> : null}
+            {/* Profile 和安装诊断可以与引导项并列；缺少上游只提示一次。 */}
+            {status && showStatusWarning(status, steps) ? <div className="cm-banner"><span>{status.warning}</span></div> : null}
           </div>
         ) : null}
 
@@ -373,7 +397,9 @@ export function ClaudeMomApp() {
         ) : (
           <section className="cm-body">
             {tab === "extensions" ? (
-              <Extensions onNotice={say} threePMode={Boolean(status?.config.threePMode)} />
+              extensions.kind === "loading" ? <div className="cm-placeholder"><Loader2 className="cm-spin" /></div> :
+                extensions.kind === "notice" ? <div className="cm-settings"><PageHead badge={null} title="扩展" hint={extensions.hint} /></div> :
+                <Extensions onNotice={say} threePMode={Boolean(status?.config.threePMode)} />
             ) : (
               <ClaudeSettings
                 busy={busy}
@@ -448,12 +474,12 @@ function Field({ label, hint, children }: { label: string; hint?: string; childr
   );
 }
 
-/** 全局页的标题：写明对所有上游生效，免得以为跟着左边选的上游走。 */
-function PageHead({ title, hint, children }: { title: string; hint: string; children?: ReactNode }) {
+/** 全局页的标题：默认写明对所有上游生效，免得以为跟着左边选的上游走。 */
+function PageHead({ title, hint, badge = "所有上游通用", children }: { title: string; hint: string; badge?: string | null; children?: ReactNode }) {
   return (
     <header className="cm-page-head">
       <div className="cm-grow">
-        <h2>{title}<span className="cm-tag">所有上游通用</span></h2>
+        <h2>{title}{badge ? <span className="cm-tag">{badge}</span> : null}</h2>
         <p className="cm-field-hint">{hint}</p>
       </div>
       {children}
@@ -1162,6 +1188,7 @@ function ClaudeSettings({ status, busy, onConfigure, onAction, onVoice, onNotice
 }) {
   if (!status) return <div className="cm-placeholder"><Loader2 className="cm-spin" /></div>;
   const config = status.config;
+  const { fullMode, recordedMode, localization, voice, desktopBehavior, remoteControl } = settingsVisibility(status);
   const disabled = busy !== null || !status.supported;
   const text = (key: "displayName" | "email", placeholder: string, label: string, type = "text") => (
     <Field label={label}>
@@ -1178,9 +1205,9 @@ function ClaudeSettings({ status, busy, onConfigure, onAction, onVoice, onNotice
   );
   return (
     <div className="cm-settings">
-      <PageHead hint="Claude 桌面版的界面、语音、会话等。切换上游不会改动这里。" title="Claude 设置" />
+      <PageHead hint={fullMode ? "Claude 桌面版的界面、语音、会话等。切换上游不会改动这里。" : "Linux 下目前仅支持 3p 网关模式。"} title="Claude 设置" />
       <section className="cm-card">
-        <Field
+        {!fullMode ? <Field label="界面">{LINUX_MODE_LABEL}</Field> : <Field
           hint={config.threePMode
             ? "Claude 安装包自带的新界面（Claude 的第三方模式）：随 Claude 更新，对话、Cowork、Code 由 Claude 直接调本地服务转给上游。没有账号相关的功能，不用信任证书，目前只有英文"
             : "按 claude.ai 录制的界面，模拟一个 claude.ai 账号：功能最全，有中文"}
@@ -1190,8 +1217,8 @@ function ClaudeSettings({ status, busy, onConfigure, onAction, onVoice, onNotice
             <option value="recorded">录制版（默认）</option>
             <option value="local">本机版（第三方模式）</option>
           </select>
-        </Field>
-        {!config.threePMode && (status.templates?.length ?? 0) > 1 ? (
+        </Field>}
+        {recordedMode && (status.templates?.length ?? 0) > 1 ? (
           <Field hint="录制时的 claude.ai 版本（接口数据 + 页面外壳）。新版本功能新；新版本有问题时可以换回旧的。前端代码按所选版本从 Anthropic 下载" label="版本">
             <select
               disabled={disabled}
@@ -1203,17 +1230,17 @@ function ClaudeSettings({ status, busy, onConfigure, onAction, onVoice, onNotice
             </select>
           </Field>
         ) : null}
-        {config.threePMode ? null : (
+        {!recordedMode ? null : (
           <Toggle checked={config.hubHome ?? true} detail="Claude 正在小范围试验的主页布局：对话和 Cowork 合在一个输入框里，没有「对话 | Cowork」切换。默认开；关掉改用有切换的经典主页" disabled={disabled} label="合并式主页（实验）" onChange={(next) => onConfigure({ hubHome: next })} />
         )}
-        <Toggle
+        {localization ? <Toggle
           checked={config.localization}
           detail={config.threePMode ? "本机版不支持：这套界面只读 Claude 安装包里自带的语言包，里面没有中文（菜单等桌面部分跟随系统语言）" : undefined}
           disabled={disabled || config.threePMode}
           label="界面汉化"
           onChange={(next) => onConfigure({ localization: next })}
-        />
-        <Toggle
+        /> : null}
+        {voice ? <Toggle
           checked={config.voiceInput}
           detail={config.threePMode
             ? "本机版暂不支持：第三方模式下的听写只对接 Claude 的网关单点登录（SSO），本地服务还没实现"
@@ -1221,22 +1248,22 @@ function ClaudeSettings({ status, busy, onConfigure, onAction, onVoice, onNotice
           disabled={disabled || config.threePMode}
           label="语音输入"
           onChange={onVoice}
-        />
-        {config.voiceInput && !config.threePMode && !status.dictationReady ? <VoiceModel onReady={() => onAction("prepare")} /> : null}
-        <Toggle
+        /> : null}
+        {voice && config.voiceInput && recordedMode && !status.dictationReady ? <VoiceModel onReady={() => onAction("prepare")} /> : null}
+        {fullMode ? <Toggle
           checked={config.importCliSessions ?? true}
           detail="启动 Claude 前，把终端、BaoCode 等命令行里建的会话加进左侧列表（已在列表里的、删过的不会重复加）。"
           disabled={disabled}
           label="显示命令行会话"
           onChange={(next) => onConfigure({ importCliSessions: next })}
-        />
+        /> : null}
       </section>
 
-      <DesktopBehaviorSection config={config} disabled={disabled} onConfigure={onConfigure} onNotice={onNotice} />
+      {desktopBehavior ? <DesktopBehaviorSection config={config} disabled={disabled} onConfigure={onConfigure} onNotice={onNotice} /> : null}
 
-      <RemoteControlSection config={config} disabled={disabled} onConfigure={onConfigure} running={status.running} />
+      {remoteControl ? <RemoteControlSection config={config} disabled={disabled} onConfigure={onConfigure} running={status.running} /> : null}
 
-      <details className="cm-more">
+      {fullMode ? <details className="cm-more">
         <summary>会话</summary>
         <Toggle
           checked={config.codeShareHome ?? true}
@@ -1249,9 +1276,9 @@ function ClaudeSettings({ status, busy, onConfigure, onAction, onVoice, onNotice
         <div className="cm-row-actions">
           <button className="cm-btn cm-btn-small" disabled={disabled || status.claudeRunning} onClick={() => onAction("sync_sessions")} type="button">立即同步</button>
         </div>
-      </details>
+      </details> : null}
 
-      <details className="cm-more">
+      {fullMode ? <details className="cm-more">
         <summary>账号显示</summary>
         <p className="cm-field-hint">只改 Claude 里显示的信息，下次启动生效。</p>
         {text("displayName", "Local User", "用户名")}
@@ -1261,9 +1288,9 @@ function ClaudeSettings({ status, busy, onConfigure, onAction, onVoice, onNotice
             {["free", "pro", "max", "ultra"].map((plan) => <option key={plan} value={plan}>{plan[0].toUpperCase() + plan.slice(1)}</option>)}
           </select>
         </Field>
-      </details>
+      </details> : null}
 
-      <details className="cm-more">
+      {fullMode ? <details className="cm-more">
         <summary>高级</summary>
         <Toggle checked={config.cowork ?? true} detail="关掉后按 Claude 自己的开关，新版 Claude 通常只剩 Chat / Code。系统条件（Windows 需商店版、虚拟化可用）仍由 Claude 检查" disabled={disabled} label="Cowork" onChange={(next) => onConfigure({ cowork: next })} />
         {(config.cowork ?? true) && status.caMachineSupported && !status.caMachineTrusted ? (
@@ -1283,7 +1310,7 @@ function ClaudeSettings({ status, busy, onConfigure, onAction, onVoice, onNotice
             ? <button className="cm-btn cm-btn-small" disabled={busy !== null} onClick={() => onAction("untrust")} type="button">取消信任</button>
             : <button className="cm-btn cm-btn-small" disabled={busy !== null} onClick={() => onAction("trust")} type="button"><ShieldCheck />信任</button>}
         </div>
-      </details>
+      </details> : null}
     </div>
   );
 }
