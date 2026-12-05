@@ -25,29 +25,88 @@ import crypto from "node:crypto";
 import { Duplex } from "node:stream";
 import zlib from "node:zlib";
 import { fileURLToPath } from "node:url";
-import { ConnectorError, connectorRecord, createConnectorService } from "./connectors.mjs";
-import { createConversationService } from "./conversation-service.mjs";
-import { isPatchedStartupAsset, startupAssets } from "./scripts/patch-dictation-start.mjs";
-import { createGatewayStreamParser, createStateStore, gatewayBetaHeader, gatewayBody, gatewayHttpError, gatewayModel, gatewayTarget, isPrivateFile, localSessionKey, mergePoolModels, modelList, modelSelectors, isLocalNetworkHost, modelWindow, opencodeSessionHeaders, planProfile, requestSessionId, runtimeConfig } from "./runtime.mjs";
+import { createGatewayStreamParser, gatewayBetaHeader, gatewayBody, gatewayHttpError, gatewayModel, gatewayTarget, isPrivateFile, localSessionKey, localRequestUrl, mergePoolModels, modelList, modelSelectors, isLocalNetworkHost, modelWindow, opencodeSessionHeaders, planProfile, requestSessionId, runtimeConfig } from "./runtime.mjs";
 import { responsesRequest } from "./gateway.mjs";
-import { createOfficialAssets, createFrameAssets, loadCoworkSystemPrompt } from "./official-assets.mjs";
-import { createArtifactService } from "./artifacts.mjs";
-import { createRemoteBridge, rewriteSystemModelHint } from "./remote-bridge.mjs";
-import { EXTENSION_PREFIX, PAGE_PACKAGE_PREFIX, PAGE_RUNTIME_PATH, createExtensions, createPagePlan } from "./extensions.mjs";
-import { createBackendHost, defaultRunnerPath } from "./ext-backend.mjs";
-import { PAGE_API_PREFIX, createPageApi } from "./page-api.mjs";
-import { DIRECTORY_MARKETPLACE, installablePlugin, installedDirectoryRecord, libraryItem, pluginRecord, pluginRepository, zipSubtree } from "./plugins.mjs";
-import { createBlobStore, createProjectApi, withProjectContext, withProjectMessages } from "./projects.mjs";
-import { createSkillService } from "./skills.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const runtime = runtimeConfig();
-const officialAssets = runtime.managed
+// Linux 3p 只开放健康检查、模型列表、推理和计数，并用独立客户端令牌鉴权。
+// 网关不加载页面、扩展或会话存储，也不需要本地 CA 或 CONNECT 代理。
+const { gatewayOnly } = runtime;
+async function loadPageModules() {
+  const [
+    pageState, connectors, conversations, dictationPatch, official, artifacts,
+    remote, ext, extBackend, pageApiMod, plugins, projects, skills,
+  ] = await Promise.all([
+    import("./page-state.mjs"),
+    import("./connectors.mjs"),
+    import("./conversation-service.mjs"),
+    import("./scripts/patch-dictation-start.mjs"),
+    import("./official-assets.mjs"),
+    import("./artifacts.mjs"),
+    import("./remote-bridge.mjs"),
+    import("./extensions.mjs"),
+    import("./ext-backend.mjs"),
+    import("./page-api.mjs"),
+    import("./plugins.mjs"),
+    import("./projects.mjs"),
+    import("./skills.mjs"),
+  ]);
+  return {
+    createStateStore: pageState.createStateStore,
+    ConnectorError: connectors.ConnectorError,
+    connectorRecord: connectors.connectorRecord,
+    createConnectorService: connectors.createConnectorService,
+    createConversationService: conversations.createConversationService,
+    isPatchedStartupAsset: dictationPatch.isPatchedStartupAsset,
+    startupAssets: dictationPatch.startupAssets,
+    createOfficialAssets: official.createOfficialAssets,
+    createFrameAssets: official.createFrameAssets,
+    loadCoworkSystemPrompt: official.loadCoworkSystemPrompt,
+    createArtifactService: artifacts.createArtifactService,
+    createRemoteBridge: remote.createRemoteBridge,
+    rewriteSystemModelHint: remote.rewriteSystemModelHint,
+    EXTENSION_PREFIX: ext.EXTENSION_PREFIX,
+    PAGE_PACKAGE_PREFIX: ext.PAGE_PACKAGE_PREFIX,
+    PAGE_RUNTIME_PATH: ext.PAGE_RUNTIME_PATH,
+    createExtensions: ext.createExtensions,
+    createPagePlan: ext.createPagePlan,
+    createBackendHost: extBackend.createBackendHost,
+    defaultRunnerPath: extBackend.defaultRunnerPath,
+    PAGE_API_PREFIX: pageApiMod.PAGE_API_PREFIX,
+    createPageApi: pageApiMod.createPageApi,
+    DIRECTORY_MARKETPLACE: plugins.DIRECTORY_MARKETPLACE,
+    installablePlugin: plugins.installablePlugin,
+    installedDirectoryRecord: plugins.installedDirectoryRecord,
+    libraryItem: plugins.libraryItem,
+    pluginRecord: plugins.pluginRecord,
+    pluginRepository: plugins.pluginRepository,
+    zipSubtree: plugins.zipSubtree,
+    createBlobStore: projects.createBlobStore,
+    createProjectApi: projects.createProjectApi,
+    withProjectContext: projects.withProjectContext,
+    withProjectMessages: projects.withProjectMessages,
+    createSkillService: skills.createSkillService,
+  };
+}
+const {
+  createStateStore,
+  ConnectorError, connectorRecord, createConnectorService,
+  createConversationService, isPatchedStartupAsset, startupAssets,
+  createOfficialAssets, createFrameAssets, loadCoworkSystemPrompt,
+  createArtifactService, createRemoteBridge, rewriteSystemModelHint,
+  EXTENSION_PREFIX, PAGE_PACKAGE_PREFIX, PAGE_RUNTIME_PATH, createExtensions, createPagePlan,
+  createBackendHost, defaultRunnerPath, PAGE_API_PREFIX, createPageApi,
+  DIRECTORY_MARKETPLACE, installablePlugin, installedDirectoryRecord, libraryItem, pluginRecord, pluginRepository, zipSubtree,
+  createBlobStore, createProjectApi, withProjectContext, withProjectMessages,
+  createSkillService,
+} = gatewayOnly ? {} : await loadPageModules();
+const officialAssets = !gatewayOnly && runtime.managed
   ? createOfficialAssets(process.env.CLAUDE_LOCAL_DESKTOP_RESOURCES)
   : null;
-const frameAssets = createFrameAssets(process.env.CLAUDE_LOCAL_DESKTOP_RESOURCES);
+const frameAssets = gatewayOnly ? null : createFrameAssets(process.env.CLAUDE_LOCAL_DESKTOP_RESOURCES);
 const LOCALIZATION_SHIM_PATH = "/__codex_plus/claude-localization.js";
-const localizationShim = runtime.managed && !runtime.recordedDir && runtime.localization
+const localizationShim = !gatewayOnly && runtime.managed && !runtime.recordedDir && runtime.localization
   ? fs.readFileSync(path.join(here, "page-shim.js"))
   : null;
 
@@ -96,13 +155,13 @@ const officialShell = runtime.managed && officialAssets
   : null;
 
 // 页面扩展（见 extensions.mjs）：启用中的扩展的 js / css 以同源地址插进页面外壳，每次请求现读。
-const extensions = runtime.managed && runtime.extensionDirs.length && runtime.extensionsState
+const extensions = !gatewayOnly && runtime.managed && runtime.extensionDirs.length && runtime.extensionsState
   ? createExtensions({ dirs: runtime.extensionDirs.map((dir) => path.resolve(dir)), stateFile: runtime.extensionsState })
   : null;
 
 // Codex++ 拓展包（codexpp.json）：页面运行时和每个包各是一个同源脚本，内容来自宿主程序写的注入计划（见 extensions.mjs）。
 // 页面经 /__codex_plus/api/v1/ 调后台（见 page-api.mjs）；令牌每次启动现生成，随运行时脚本下发。
-const pagePlan = runtime.managed && runtime.pagePlan
+const pagePlan = !gatewayOnly && runtime.managed && runtime.pagePlan
   ? createPagePlan({ planFile: path.resolve(runtime.pagePlan), isPrivate: isPrivateFile })
   : null;
 const PAGE_TOKEN = crypto.randomBytes(32).toString("hex");
@@ -167,7 +226,7 @@ const CACHE_DIR = process.env.CLAUDE_LOCAL_CACHE_DIR || path.join(here, ".cache"
 // POC_DIR 只在两类来源下启用：显式 dev 覆盖（CLAUDE_LOCAL_RECORDED_DIR），
 // 或由后端 install_assets 写入代理旁的内嵌模板（mock/.codex-plus-template 标记）。
 // 代理目录里来历不明的 mock 一律忽略（托管测试用 privateFixture 守住这条）。
-const TRUSTED_TEMPLATE = fs.existsSync(path.join(here, "mock", ".codex-plus-template"));
+const TRUSTED_TEMPLATE = !gatewayOnly && fs.existsSync(path.join(here, "mock", ".codex-plus-template"));
 const POC_DIR = runtime.recordedDir || (TRUSTED_TEMPLATE ? here : null);
 // 模板按录制版本放在 mock/<build>/（每个前端版本一组接口数据 + 页面外壳）。设置里选了哪个用哪个，
 // 没选或选的已经下架就用最新的（按外壳里的 data-build-timestamp）。没有版本目录时是旧的平铺布局
@@ -242,14 +301,15 @@ let listeningPort = PORT;
 let persistenceWarning = null;
 
 if (!Number.isInteger(PORT) || PORT < 0 || PORT > 65535) throw new Error("Invalid Claude local proxy port");
-if (runtime.managed && (!READY_FILE || !STATE_FILE)) throw new Error("Managed Claude requires runtime state paths");
-if (runtime.managed && !officialAssets) throw new Error("Managed Claude requires the original Claude Desktop resources path");
+if (runtime.managed && (!READY_FILE || (!gatewayOnly && !STATE_FILE))) throw new Error("Managed Claude requires runtime state paths");
+if (runtime.managed && !gatewayOnly && !officialAssets) throw new Error("Managed Claude requires the original Claude Desktop resources path");
 
-fs.mkdirSync(CACHE_DIR, { recursive: true });
+if (!gatewayOnly) fs.mkdirSync(CACHE_DIR, { recursive: true });
 
-const key = fs.readFileSync(path.join(CA_DIR, "server.key"));
-const cert = fs.readFileSync(path.join(CA_DIR, "server.crt"));
-const ctx = tls.createSecureContext({ key, cert });
+const ctx = gatewayOnly ? null : tls.createSecureContext({
+  key: fs.readFileSync(path.join(CA_DIR, "server.key")),
+  cert: fs.readFileSync(path.join(CA_DIR, "server.crt")),
+});
 
 // ── mock 数据 ────────────────────────────────────────────────
 // 显示给 Claude 的账号信息：用户名、邮箱与套餐来自本地设置。
@@ -373,7 +433,7 @@ function loadRecordedBootstrap() {
   return null;
 }
 
-const RECORDED_BOOTSTRAP = loadRecordedBootstrap();
+const RECORDED_BOOTSTRAP = gatewayOnly ? null : loadRecordedBootstrap();
 
 // Cowork 的系统提示词由官方桌面端通过 system_prompts.cowork_system_prompt 下发。
 // 本地 mock 缺这一项时，渲染端拿到的提示词是空的，会直接报「Cowork 目前不可用」。
@@ -409,7 +469,7 @@ function coworkSystemPrompts() {
 // i18n 字典：.cache 里录制过的真实翻译文件（url 形如 claude.ai/i18n/s/zh-Hans.json?v=...）
 const i18nMap = (() => {
   const m = new Map(); // pathname -> abs body file
-  if (dataManaged) return m;
+  if (gatewayOnly || dataManaged) return m;
   try {
     for (const f of fs.readdirSync(READ_CACHE)) {
       if (!f.endsWith(".json")) continue;
@@ -534,7 +594,7 @@ function jsonWithActiveOrg(res, obj, code = 200) {
 
 function health() {
   return {
-    instanceId: INSTANCE_ID, pid: process.pid, port: listeningPort, mode: MODE,
+    instanceId: INSTANCE_ID, pid: process.pid, port: listeningPort, mode: MODE, gatewayOnly,
     lastClientAt, ...(persistenceWarning ? { warning: persistenceWarning } : {}),
   };
 }
@@ -571,11 +631,11 @@ const CONNECTORS = new Map(); // 连接器 uuid → 记录（见 connectors.mjs�
 const PROJECTS = new Map(); // 项目 uuid → 记录（见 projects.mjs）
 const OAUTH_CODE_SCOPES = new Map(); // 本地 OAuth authorize 签发的 code → scope
 let DEVICE_ROW = null; // Code 模式注册的设备行 {id, k, ...}
-const stateStore = createStateStore(STATE_FILE, CONV_STATE, NOTIFICATION_SETTINGS, (warning) => {
+const stateStore = gatewayOnly ? null : createStateStore(STATE_FILE, CONV_STATE, NOTIFICATION_SETTINGS, (warning) => {
   persistenceWarning = warning;
   console.error(warning);
 }, INSTALLED_PLUGINS, CONNECTORS, PROJECTS);
-const projectApi = createProjectApi({
+const projectApi = gatewayOnly ? null : createProjectApi({
   projects: PROJECTS,
   // 项目知识的正文和上传的文件放在状态文件旁边，不进状态文件。
   blobs: createBlobStore(STATE_FILE ? path.join(path.dirname(STATE_FILE), "project-files") : null),
@@ -599,7 +659,7 @@ function claudeAppDataDir() {
   return path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), ".config"), "Claude");
 }
 
-const ARTIFACT_ROOT = process.env.CLAUDE_LOCAL_ARTIFACT_ROOT || path.join(
+const ARTIFACT_ROOT = gatewayOnly ? null : process.env.CLAUDE_LOCAL_ARTIFACT_ROOT || path.join(
   claudeAppDataDir(),
   "typed-artifacts",
   ACCOUNT.uuid.replace(/-/g, "").slice(0, 8),
@@ -609,7 +669,7 @@ const FRAME_ROOT = process.env.CLAUDE_LOCAL_FRAME_ROOT || (
   STATE_FILE ? path.join(path.dirname(STATE_FILE), "frame-runtime") : path.join(here, "frame-runtime")
 );
 const FRAME_ASSETS_AVAILABLE = Boolean(officialAssets?.read?.("/frame-shell.html"));
-const artifactService = createArtifactService({
+const artifactService = gatewayOnly ? null : createArtifactService({
   artifactRoot: ARTIFACT_ROOT,
   frameRoot: FRAME_ROOT,
   origin: "https://claude.ai",
@@ -621,13 +681,13 @@ const artifactService = createArtifactService({
 const SKILLS_ROOT = process.env.CLAUDE_LOCAL_SKILLS_ROOT || (
   STATE_FILE ? path.join(path.dirname(STATE_FILE), "skills") : path.join(here, "skills")
 );
-const skillService = createSkillService({ stateDir: SKILLS_ROOT, log });
+const skillService = gatewayOnly ? null : createSkillService({ stateDir: SKILLS_ROOT, log });
 
-const REMOTE_CONTROL_ENABLED = process.env.CLAUDE_LOCAL_REMOTE_CONTROL === "1";
+const REMOTE_CONTROL_ENABLED = !gatewayOnly && process.env.CLAUDE_LOCAL_REMOTE_CONTROL === "1";
 const remoteStateFile = process.env.CLAUDE_LOCAL_STATE_FILE
   ? path.join(path.dirname(process.env.CLAUDE_LOCAL_STATE_FILE), "remote-bridge-state.json")
   : null;
-const remoteBridge = createRemoteBridge({
+const remoteBridge = gatewayOnly ? null : createRemoteBridge({
   apiBaseUrl: "https://api.anthropic.com",
   ...(remoteStateFile ? { stateFile: remoteStateFile } : {}),
   getModels: () => ({
@@ -671,7 +731,7 @@ function ensureConv(uuid) {
 }
 
 // claudeai-rpc 服务：StreamTimeline / PerformAction / 其余 ConversationService 方法
-const conversationService = createConversationService({
+const conversationService = gatewayOnly ? null : createConversationService({
   ensureConv,
   listConvs: () => [...CONV_STATE.values()],
   log,
@@ -2274,7 +2334,7 @@ function forwardGateway(req, res, requestPath, raw) {
   const requested = new URL(requestPath, "http://localhost");
   if (req.method === "POST" && requested.pathname === "/v1/messages") {
     const cliSid = requestSessionId(req.headers, raw);
-    const overrideModel = remoteBridge.resolveModelOverride(cliSid);
+    const overrideModel = remoteBridge?.resolveModelOverride(cliSid);
     let nextRaw = raw;
     if (overrideModel) {
       try {
@@ -2736,7 +2796,7 @@ function directoryPluginByName(name) {
   return directoryPlugin(`name:${name}`, `${PLUGIN_DIRECTORY_URL}?limit=1&filter=${encodeURIComponent(filter)}`);
 }
 
-const connectorService = createConnectorService({
+const connectorService = gatewayOnly ? null : createConnectorService({
   connectors: CONNECTORS,
   send: upstreamCall,
   changed: () => stateStore.flush(),
@@ -3048,7 +3108,7 @@ function pluginApi(req, res, url, p) {
 }
 
 // ── 请求处理 ─────────────────────────────────────────────────
-const demoHtml = MODE === "demo" ? fs.readFileSync(path.join(here, "demo", "index.html")) : null;
+const demoHtml = !gatewayOnly && MODE === "demo" ? fs.readFileSync(path.join(here, "demo", "index.html")) : null;
 
 // Artifacts MCP 鉴权闸：挡住内容子域与外部浏览器 Origin，主站同源与本机 CLI 放行。
 function serveArtifactsMcp(req, res, url, hostName) {
@@ -3624,7 +3684,7 @@ function handle(req, res, hostHeader) {
 }
 
 // 内层 HTTP server：处理解密后的请求
-const inner = http.createServer((req, res) => handle(req, res, req.headers.host));
+const inner = gatewayOnly ? null : http.createServer((req, res) => handle(req, res, req.headers.host));
 
 let activeDictationWsConnections = 0;
 
@@ -3840,14 +3900,15 @@ function handleDictationUpgrade(req, clientSocket, head) {
   request.end();
 }
 
-inner.on("upgrade", handleDictationUpgrade);
+inner?.on("upgrade", handleDictationUpgrade);
 
 // 外层 HTTP server：CONNECT 做 TLS 终止；普通 HTTP（桌面 CLI 的 ANTHROPIC_BASE_URL 流量）
 // 剥掉桌面端多发、上游网关不认的字段后转给本地 magpie。
 const outer = http.createServer((req, res) => {
-  const u = new URL(req.url, `http://${req.headers.host || "127.0.0.1"}`);
+  const u = localRequestUrl(req.url, req.headers.host);
+  if (!u) return json(res, { error: "Invalid request URL" }, 400);
   // 连接器登录的回调是浏览器直接打开的，带不了本地凭据：凭的是登录开始时发出去的随机 state。
-  if (req.method === "GET" && u.pathname === CONNECTOR_SIGN_IN_PATH) return connectorSignInCallback(res, u);
+  if (!gatewayOnly && req.method === "GET" && u.pathname === CONNECTOR_SIGN_IN_PATH) return connectorSignInCallback(res, u);
   if (runtime.managed && req.headers.origin !== undefined) return json(res, { error: "Browser origins are not allowed" }, 403);
   if (req.method === "GET" && u.pathname === "/__codex_claude_local/health") return json(res, health());
   if (runtime.managed) {
@@ -3855,7 +3916,7 @@ const outer = http.createServer((req, res) => {
       ? req.headers.authorization.slice(7) : "";
     const supplied = typeof req.headers["x-api-key"] === "string" ? req.headers["x-api-key"] : bearer;
     const actual = Buffer.from(supplied);
-    const expected = Buffer.from(runtime.key);
+    const expected = Buffer.from(runtime.clientToken);
     if (actual.length !== expected.length || !crypto.timingSafeEqual(actual, expected)) {
       return json(res, { error: "Local gateway authorization required" }, 403);
     }
@@ -3866,6 +3927,10 @@ const outer = http.createServer((req, res) => {
   if (req.method === "POST" && u.pathname === "/v1/messages") {
     return readBody(req, fwd);
   }
+  if (req.method === "POST" && u.pathname === "/v1/messages/count_tokens") {
+    return readBody(req, (raw) => json(res, { input_tokens: Math.max(1, Math.ceil(raw.length / 4)), context_management: null }));
+  }
+  if (gatewayOnly) return json(res, { error: "Not found" }, 404);
   // Artifacts & Code Projects：CLI/Code 直连本机端口时也可使用（外层已过 Bearer 鉴权）。
   if (req.method === "POST" && u.pathname === "/api/artifacts/mcp") {
     return serveArtifactsMcp(req, res, u, (u.hostname || "127.0.0.1").toLowerCase());
@@ -3898,9 +3963,6 @@ const outer = http.createServer((req, res) => {
     const body = JSON.stringify({ uuid: ORG.uuid, settings: {}, content: { entries: {} }, checksum: "local-1" });
     res.writeHead(200, { "content-type": "application/json; charset=utf-8", "content-length": Buffer.byteLength(body), etag: '"local-1"', "cache-control": "no-store" });
     return res.end(body);
-  }
-  if (req.method === "POST" && u.pathname === "/v1/messages/count_tokens") {
-    return readBody(req, (raw) => json(res, { input_tokens: Math.max(1, Math.ceil(raw.length / 4)), context_management: null }));
   }
   // 其余 HTTP 请求（GET/POST 等）原样转发 magpie
   return readBody(req, fwd);
@@ -3983,7 +4045,7 @@ function passThrough(clientSocket, host, port, head) {
   attach(net.connect(Number(port), host, () => established()));
 }
 
-outer.on("connect", (req, clientSocket, head) => {
+if (!gatewayOnly) outer.on("connect", (req, clientSocket, head) => {
   noteClient();
   clientSocket.on("error", () => {});
   const [host, port = "443"] = req.url.split(":");
@@ -4019,11 +4081,11 @@ function shutdown() {
   if (stopping) return;
   stopping = true;
   clearTimeout(readyWriteTimer);
-  stateStore.flush();
+  stateStore?.flush();
   backendHost?.stopAll();
   frameAssets?.close();
   officialAssets?.close();
-  remoteBridge.close();
+  remoteBridge?.close();
   outer.close(() => process.exit(0));
   for (const socket of clientSockets) socket.destroy();
   setTimeout(() => process.exit(0), 1000).unref();

@@ -30,7 +30,11 @@ static OPERATION: Mutex<()> = Mutex::new(());
 include!(concat!(env!("OUT_DIR"), "/templates.rs"));
 
 fn all_assets() -> impl Iterator<Item = &'static (&'static str, &'static [u8])> {
-    ASSETS.iter().chain(TEMPLATE_ASSETS.iter()).chain(crate::extensions::BUILTIN.iter())
+    GATEWAY_ASSETS
+        .iter()
+        .chain(FULL_MODE_ONLY_ASSETS.iter())
+        .chain(TEMPLATE_ASSETS.iter())
+        .chain(crate::extensions::BUILTIN.iter())
 }
 
 /// 内嵌的录制版本：build id 与该版本前端的构建时间（秒，取自页面外壳的 data-build-timestamp），新的在前。
@@ -59,26 +63,21 @@ pub struct TemplateVersion {
     pub built_at: Option<u64>,
 }
 
-const ASSETS: &[(&str, &[u8])] = &[
-    (
-        "proxy.mjs",
-        include_bytes!("../runtime/proxy.mjs"),
-    ),
+// 网关只加载四个模块。原版完整模式包含这四项和下面的页面资源。
+#[cfg(test)]
+mod asset_tests;
+
+pub(crate) const GATEWAY_ASSETS: &[(&str, &[u8])] = &[
+    ("proxy.mjs", include_bytes!("../runtime/proxy.mjs")),
+    ("runtime.mjs", include_bytes!("../runtime/runtime.mjs")),
+    ("gateway.mjs", include_bytes!("../runtime/gateway.mjs")),
+    ("responses.mjs", include_bytes!("../runtime/responses.mjs")),
+];
+
+const FULL_MODE_ONLY_ASSETS: &[(&str, &[u8])] = &[
     (
         "page-shim.js",
         include_bytes!("../assets/localization/page-shim.js"),
-    ),
-    (
-        "runtime.mjs",
-        include_bytes!("../runtime/runtime.mjs"),
-    ),
-    (
-        "responses.mjs",
-        include_bytes!("../runtime/responses.mjs"),
-    ),
-    (
-        "gateway.mjs",
-        include_bytes!("../runtime/gateway.mjs"),
     ),
     (
         "official-assets.mjs",
@@ -159,6 +158,10 @@ const ASSETS: &[(&str, &[u8])] = &[
     (
         "catalogs/zh-Hans.overrides.json",
         include_bytes!("../assets/localization/catalogs/zh-Hans.overrides.json"),
+    ),
+    (
+        "page-state.mjs",
+        include_bytes!("../runtime/page-state.mjs"),
     ),
 ];
 
