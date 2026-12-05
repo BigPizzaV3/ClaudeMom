@@ -36,8 +36,14 @@ pub fn atomic_write_with(
         }
     };
     let temp_path = temp_path_for(path);
-    let write_result = (|| -> std::io::Result<()> {
-        let mut temp_file = File::create(&temp_path)?;
+    let mut options = File::options();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut temp_file = options
+        .open(&temp_path)
+        .with_context(|| format!("failed to create temp file {}", temp_path.display()))?;
+    let write_result = (move || -> std::io::Result<()> {
         write_contents(&mut temp_file)?;
         temp_file.flush()?;
         if let Some(permissions) = existing_permissions {
@@ -87,13 +93,9 @@ fn resolve_symlink_target(path: &Path) -> Option<PathBuf> {
 }
 
 fn temp_path_for(path: &Path) -> PathBuf {
-    let mut temp_path = path.to_path_buf();
-    let extension = path.extension().and_then(|value| value.to_str());
-    temp_path.set_extension(match extension {
-        Some(extension) => format!("{extension}.tmp"),
-        None => "tmp".to_string(),
-    });
-    temp_path
+    let mut name = path.as_os_str().to_owned();
+    name.push(format!(".{}.tmp", uuid::Uuid::new_v4()));
+    PathBuf::from(name)
 }
 
 #[cfg(not(windows))]
@@ -141,4 +143,30 @@ fn replace_file(source: &Path, target: &Path) -> anyhow::Result<()> {
     Err(last_error
         .map(anyhow::Error::from)
         .unwrap_or_else(|| anyhow::anyhow!("替换文件失败")))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn temporary_file_is_private_and_final_mode_is_preserved() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("upstreams.json");
+        for previous in [None, Some(0o640)] {
+            if let Some(mode) = previous {
+                fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+            }
+            atomic_write_with(&path, |file| {
+                assert_eq!(file.metadata()?.permissions().mode() & 0o777, 0o600);
+                file.write_all(b"{}")
+            })
+            .unwrap();
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                previous.unwrap_or(0o600)
+            );
+        }
+    }
 }

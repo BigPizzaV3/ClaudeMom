@@ -452,8 +452,12 @@ const SWITCH_STATE_FILE: &str = "real-profile-switch.json";
 const CONFIG_LIBRARY_BACKUP: &str = "configLibrary.codex-plus-backup";
 /// 第三方模式下本程序写进 `Claude-3p/configLibrary` 的那份配置：固定 id，`_meta.json` 带标记，
 /// 还原时只删带标记的（用户自己的或别的工具写的 configLibrary 一律先挪开、事后放回）。
-const GATEWAY_CONFIG_ID: &str = "00000000-0000-4000-8000-636c6175646d";
-const GATEWAY_CONFIG_MARKER: &str = "claudeMomGateway";
+pub(crate) const GATEWAY_CONFIG_ID: &str = "00000000-0000-4000-8000-636c6175646d";
+pub(crate) const GATEWAY_CONFIG_MARKER: &str = "claudeMomGateway";
+
+pub(crate) fn gateway_meta() -> Value {
+    json!({"appliedId":GATEWAY_CONFIG_ID,"entries":[{"id":GATEWAY_CONFIG_ID,"name":"ClaudeMom"}],GATEWAY_CONFIG_MARKER:true})
+}
 
 /// Claude 第三方模式的推理配置：推理走本地服务（它按上游 Key 校验，带上两种认证头、
 /// 换算模型名、去掉 diagnostics 再转给上游），模型列表照上游的来，带显示名。
@@ -551,10 +555,10 @@ const EGRESS_MANAGED_MARKER: &str = "claudeLocalManaged";
 
 /// Claude Desktop 的一组 profile 目录：data 放 1p 的 userData（claude_desktop_config.json、Cache、claude-code-sessions），
 /// mode 是写 deploymentMode 的 Claude 目录，three_p 是 3p 模式的 userData。macOS 上 data 与 mode 相同。
-struct ProfileSet {
-    data: PathBuf,
-    mode: PathBuf,
-    three_p: PathBuf,
+pub(crate) struct ProfileSet {
+    pub(crate) data: PathBuf,
+    pub(crate) mode: PathBuf,
+    pub(crate) three_p: PathBuf,
 }
 
 fn profile_sets() -> Vec<ProfileSet> {
