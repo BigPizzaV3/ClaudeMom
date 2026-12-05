@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, bail};
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 use claude_local::dictation::EngineError;
 use claude_local::{ClaudeLocalSettings, Host, Upstream};
 use serde_json::{Map, Value};
@@ -77,24 +78,7 @@ impl Host for ClaudeMomHost {
 
     fn load_config(&self) -> Result<ClaudeLocalSettings> {
         let map = read_settings_map()?;
-        let stored = map.get(SETTINGS_KEY).cloned();
-        let mut config: ClaudeLocalSettings = stored
-            .clone()
-            .map(serde_json::from_value)
-            .transpose()?
-            .unwrap_or_default();
-        // ClaudeMom 只有完整功能模式。
-        config.enabled = true;
-        // 会话同步默认开：平时在普通 Claude / 3p 模式建的会话记录在 ~/.claude，完整功能模式用独立目录，
-        // 不同步的话左侧列表里的会话全显示「在磁盘上未找到会话」。用户关掉过就尊重。
-        if stored.as_ref().and_then(|value| value.get("sessionSync")).is_none() {
-            config.session_sync = true;
-        }
-        // Code 页签默认和命令行共用 ~/.claude（填上实际生效的值，界面才显示得对）。
-        if config.code_share_home.is_none() {
-            config.code_share_home = Some(self.default_code_share_home());
-        }
-        Ok(config)
+        effective_settings(map.get(SETTINGS_KEY), self.default_code_share_home())
     }
 
     fn save_config(&self, config: &ClaudeLocalSettings) -> Result<()> {
@@ -102,7 +86,15 @@ impl Host for ClaudeMomHost {
         let mut map = read_settings_map()?;
         let mut config = config.clone();
         config.enabled = true;
-        map.insert(SETTINGS_KEY.into(), serde_json::to_value(config)?);
+        #[cfg(target_os = "linux")]
+        let value = merge_linux_settings(
+            map.get(SETTINGS_KEY),
+            &config,
+            self.default_code_share_home(),
+        )?;
+        #[cfg(not(target_os = "linux"))]
+        let value = serde_json::to_value(config)?;
+        map.insert(SETTINGS_KEY.into(), value);
         claude_local::fsutil::atomic_write(&settings_path(), &serde_json::to_vec_pretty(&Value::Object(map))?)
     }
 
@@ -114,14 +106,19 @@ impl Host for ClaudeMomHost {
         self.active_upstream()
     }
 
+    fn prepared_upstream_fingerprint(&self, _: &ClaudeLocalSettings, upstream: &Upstream) -> Value {
+        upstream.fingerprint()
+    }
+
     fn default_code_share_home(&self) -> bool {
         true
     }
 
     fn dictation_ready(&self, config: &ClaudeLocalSettings) -> bool {
-        config.voice_input && claude_local::dictation::model_ready()
+        !cfg!(target_os = "linux") && config.voice_input && claude_local::dictation::model_ready()
     }
 
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     fn prepare_dictation_service(&self) -> Result<()> {
         let availability: claude_local::dictation::server::Availability = Arc::new(|| {
             let config = ClaudeMomHost.load_config().map_err(|error| EngineError::new(500, format!("{error:#}")))?;
@@ -136,7 +133,127 @@ impl Host for ClaudeMomHost {
         claude_local::dictation::server::ensure_running(&state_dir(), availability).map(|_| ())
     }
 
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    fn prepare_dictation_service(&self) -> Result<()> {
+        bail!(claude_local::dictation::UNAVAILABLE)
+    }
+
     fn diagnostic(&self, event: &str, detail: Value) {
         crate::log::append(event, detail);
+    }
+}
+
+fn effective_settings(
+    stored: Option<&Value>,
+    default_code_share_home: bool,
+) -> Result<ClaudeLocalSettings> {
+    let mut config: ClaudeLocalSettings = stored
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()?
+        .unwrap_or_default();
+    // macOS / Windows 支持录制版和 3p 模式，Linux 固定使用 3p 网关。
+    config.enabled = true;
+    #[cfg(target_os = "linux")]
+    claude_local::normalize_linux_settings(&mut config);
+    // 会话同步默认开：平时在普通 Claude / 3p 模式建的会话记录在 ~/.claude，完整功能模式用独立目录，
+    // 不同步的话左侧列表里的会话全显示「在磁盘上未找到会话」。用户关掉过就尊重。
+    #[cfg(not(target_os = "linux"))]
+    if stored.and_then(|value| value.get("sessionSync")).is_none() {
+        config.session_sync = true;
+    }
+    // Code 页签默认和命令行共用 ~/.claude（填上实际生效的值，界面才显示得对）。
+    if config.code_share_home.is_none() {
+        config.code_share_home = Some(default_code_share_home);
+    }
+    Ok(config)
+}
+
+/// 只回写相对 Linux 生效配置有改动的键，保留其他平台的选择。
+#[cfg(target_os = "linux")]
+fn merge_linux_settings(
+    stored: Option<&Value>,
+    config: &ClaudeLocalSettings,
+    default_code_share_home: bool,
+) -> Result<Value> {
+    let baseline = serde_json::to_value(effective_settings(stored, default_code_share_home)?)?;
+    let update = serde_json::to_value(config)?;
+    let mut stored = stored
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    for (key, value) in update.as_object().context("Claude 设置应为 JSON 对象")? {
+        if baseline.get(key) != Some(value) {
+            stored.insert(key.clone(), value.clone());
+        }
+    }
+    // 显式传入 None 时移除可选的 Code 目录设置。
+    if config.code_share_home.is_none() {
+        stored.remove("codeShareHome");
+    }
+    Ok(Value::Object(stored))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn production_core_lists_enabled_codexpp_package() {
+        use claude_local::extensions::{self, BACKEND_RUNNER_JS, CODEXPP_CASES, PAGE_API_CONTRACT};
+        // lib.rs 的 #[ctor] 沙箱已隔离家目录并清掉 CLAUDE_MOM_STATE_DIR，可直接验证非 cfg(test) 编译的 claude-local。
+        ClaudeMomHost::install();
+        let root = state_dir().join("claude-local");
+        let package = root.join("extensions/contract-check");
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::write(
+            package.join("codexpp.json"),
+            r#"{"id":"contract-check","name":"Contract check","version":"1.0.0","backend":{"script":"backend.mjs"},"claudeDesktop":{"renderer":"main.js","methods":["status"]}}"#,
+        )
+        .unwrap();
+        std::fs::write(package.join("main.js"), "void 0;").unwrap();
+        std::fs::write(package.join("backend.mjs"), "export default () => ({});").unwrap();
+        std::fs::write(root.join("extensions.json"), r#"{"enabled":["contract-check"]}"#).unwrap();
+        let list = extensions::list();
+        let _ = std::fs::remove_dir_all(&package);
+        let _ = std::fs::remove_file(root.join("extensions.json"));
+        assert!(
+            !PAGE_API_CONTRACT.trim().is_empty()
+                && !CODEXPP_CASES.trim().is_empty()
+                && !BACKEND_RUNNER_JS.trim().is_empty()
+        );
+        assert!(
+            list.iter().any(|item| item.id == "contract-check" && item.enabled && item.format == "codexpp"),
+            "{list:?}"
+        );
+    }
+
+    #[test]
+    fn saving_unrelated_settings_keeps_stored_platform_fields() {
+        assert!(!effective_settings(None, true).unwrap().session_sync);
+        let original = serde_json::json!({
+            "threePMode": false, "sessionSync":true,"localization": true, "voiceInput": true, "cowork": true, "computerUse": true,
+            "backgroundMode": true, "forceBackgroundMode": true,
+            "remoteControl": true, "remoteControlLan": true, "remoteControlPort": 8787, "autoTakeover": true,
+            "futureSetting": [1, 2],
+        });
+        let mut effective = effective_settings(Some(&original), true).unwrap();
+        assert!(effective.three_p_mode);
+        assert!(!effective.localization);
+        assert!(!effective.voice_input && !effective.cowork);
+        assert!(!effective.session_sync);
+        assert!(
+            !effective.remote_control
+                && !effective.remote_control_lan
+                && effective.remote_control_port == 0
+                && !effective.auto_takeover
+        );
+        effective.list_all_models = true;
+        let stored = merge_linux_settings(Some(&original), &effective, true).unwrap();
+        let mut expected = original;
+        expected["listAllModels"] = serde_json::json!(true);
+        assert_eq!(stored, expected);
+        let reloaded = effective_settings(Some(&stored), true).unwrap();
+        assert_eq!(reloaded, effective);
     }
 }

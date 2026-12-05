@@ -47,3 +47,7 @@ export async function installUpdate(update: Update, onProgress: (percent: number
   });
   await relaunch();
 }
+
+export function supportsUpdates(hostPlatform: string | undefined): boolean {
+  return hostPlatform === "macos" || hostPlatform === "windows";
+}

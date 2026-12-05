@@ -571,17 +571,47 @@ mod tests {
             json!({ "id": "theme", "name": "Theme", "version": "1.0.0", "scripts": ["main.js"], "styles": ["a.css"] }).to_string(),
         )
         .unwrap();
-        super::super::write_enabled(root.path(), &["theme".to_string(), "wide-chat".to_string()].into()).unwrap();
+        super::super::write_enabled(
+            root.path(),
+            &["theme".to_string(), "wide-chat".to_string()].into(),
+        )
+        .unwrap();
 
-        assert!(page_plan_in(root.path(), &[], PageTransport::Http).legacy.is_empty());
+        assert!(
+            page_plan_in(root.path(), &[], PageTransport::Http)
+                .legacy
+                .is_empty()
+        );
         let plan = page_plan_in(root.path(), &[], PageTransport::Binding);
         assert!(plan.runtime.is_none(), "只有旧格式扩展时不注入运行时");
-        let keys: Vec<_> = plan.legacy.iter().map(|segment| (segment.key.as_str(), segment.root.is_some())).collect();
-        assert_eq!(keys, [("theme/a.css", true), ("theme/main.js", true), ("wide-chat/wide-chat.js", false)]);
+        let keys: Vec<_> = plan
+            .legacy
+            .iter()
+            .map(|segment| (segment.key.as_str(), segment.root.is_some()))
+            .collect();
+        let expected: &[(&str, bool)] = if cfg!(target_os = "linux") {
+            &[("theme/a.css", true), ("theme/main.js", true)]
+        } else {
+            &[
+                ("theme/a.css", true),
+                ("theme/main.js", true),
+                ("wide-chat/wide-chat.js", false),
+            ]
+        };
+        assert_eq!(keys, expected);
         let style = text_of(&plan.legacy[0].pieces, |_| "body{}".to_string());
-        assert!(style.contains(r#"const tag = "theme/a.css";"#) && style.contains(r#"node.textContent = "body{}";"#), "{style}");
-        let builtin = text_of(&plan.legacy[2].pieces, |_| unreachable!("内置扩展的内容直接在计划里"));
-        assert!(builtin.contains("transcript-width"));
+        assert!(
+            style.contains(r#"const tag = "theme/a.css";"#)
+                && style.contains(r#"node.textContent = "body{}";"#),
+            "{style}"
+        );
+        #[cfg(not(target_os = "linux"))]
+        {
+            let builtin = text_of(&plan.legacy[2].pieces, |_| {
+                unreachable!("内置扩展的内容直接在计划里")
+            });
+            assert!(builtin.contains("transcript-width"));
+        }
     }
 
     /// 本地服务的 Node 测试（managed.test.mjs）用的计划样本就是这里生成的，两边对同一份形状。
