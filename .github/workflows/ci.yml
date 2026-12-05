@@ -1,4 +1,4 @@
-# 每次推送 main：macOS / Windows 上跑测试并完整编一遍（不打包、不发布），发版前先把平台问题暴露出来。
+# 每次推送 main：macOS / Windows / Linux 上跑测试并完整编一遍（Linux 验证 deb，不发布），发版前先把平台问题暴露出来。
 name: CI
 
 on:
@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        platform: [macos-latest, windows-latest]
+        platform: [macos-latest, windows-latest, ubuntu-latest]
     runs-on: ${{ matrix.platform }}
     steps:
       - uses: actions/checkout@v4
@@ -23,18 +23,25 @@ jobs:
           cache: npm
           cache-dependency-path: apps/claude-mom/package-lock.json
 
-      - name: 上游协议适配与跨平台模块（Node）测试
+      - name: 网关、上游协议与跨平台模块（Node）测试
         working-directory: crates/claude-local/runtime
-        run: node --test --test-timeout=60000 responses.test.mjs gateway.test.mjs skills.test.mjs remote-bridge.test.mjs artifacts.test.mjs conversation-artifacts.test.mjs
+        run: node --test --test-timeout=60000 responses.test.mjs gateway.test.mjs gateway-only.test.mjs skills.test.mjs remote-bridge.test.mjs artifacts.test.mjs conversation-artifacts.test.mjs
 
       - uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2
 
+      - name: Linux Tauri 构建依赖
+        if: matrix.platform == 'ubuntu-latest'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev patchelf libssl-dev
+
       # sherpa-onnx-sys 把预编译库下到 target/sherpa-onnx-prebuilt/<包名>/lib，构建脚本只看 lib 目录在不在。
       # rust-cache 恢复出来的缓存里目录还在、库文件却没了：构建脚本不重新下载，链接时找不到 sherpa-onnx-c-api。
       # 库文件不在时删掉整个目录和 sherpa-onnx-sys 的构建记录（新旧两种 target 布局），让构建脚本重跑、重新下载。
       - name: sherpa-onnx 预编译库
+        if: matrix.platform != 'ubuntu-latest'
         shell: bash
         run: |
           if ! compgen -G "target/sherpa-onnx-prebuilt/*/lib/*sherpa-onnx-c-api*" > /dev/null; then
@@ -50,8 +57,24 @@ jobs:
           npm test
           npm run vite:build
 
+      - name: 验证 Linux 不依赖 sherpa-onnx
+        if: matrix.platform == 'ubuntu-latest'
+        run: |
+          tree=$(cargo tree -p claude-mom)
+          if grep -i sherpa <<< "$tree"; then exit 1; fi
+          tree=$(cargo tree --workspace --all-features)
+          if grep -i sherpa <<< "$tree"; then exit 1; fi
+
       - name: Rust 测试
         run: cargo test --workspace
+
+      - name: Linux claude-local 全特性测试
+        if: matrix.platform == 'ubuntu-latest'
+        run: cargo test -p claude-local --all-features
+
+      - name: macOS / Windows claude-local 独立构建检查
+        if: matrix.platform != 'ubuntu-latest'
+        run: cargo check -p claude-local --all-targets
 
       - name: 本地兼容服务（Node）测试
         if: matrix.platform == 'macos-latest'
@@ -61,4 +84,14 @@ jobs:
           node --test --test-timeout=120000 managed.test.mjs proxy.test.mjs page-runtime.test.mjs ext-backend.test.mjs scripts/*.test.mjs
 
       - name: release 编译
+        if: matrix.platform != 'ubuntu-latest'
         run: cargo build --release -p claude-mom
+
+      - name: Linux deb 打包验证
+        if: matrix.platform == 'ubuntu-latest'
+        working-directory: apps/claude-mom
+        run: |
+          npm run tauri -- build --bundles deb
+          for package in ../../target/release/bundle/deb/*.deb; do
+            dpkg-deb --info "$package"
+          done
