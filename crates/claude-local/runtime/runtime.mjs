@@ -3,19 +3,12 @@ import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
-import { validConnector } from "./connectors.mjs";
-import { installablePlugin } from "./plugins.mjs";
-import { validProject } from "./projects.mjs";
 
-const MAX_STATE_BYTES = 32 * 1024 * 1024;
 const MAX_TEXT = 1024 * 1024;
 // 没声明窗口的模型按 Claude 自己的假定值走；声明了就一律以声明为准。
 const DEFAULT_MODEL_WINDOW = 200_000;
-const idPattern = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
-const isRecord = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
-const isText = (value, max = MAX_TEXT) => typeof value === "string" && value.length <= max;
-const isId = (value) => typeof value === "string" && idPattern.test(value);
-const isDate = (value) => typeof value === "string" && value.length <= 64 && Number.isFinite(Date.parse(value));
+export const isRecord = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+export const isText = (value, max = MAX_TEXT) => typeof value === "string" && value.length <= max;
 
 // Claude 前端只认 free / pro / max 和 max 的 5x/20x，没有 Ultra 档：
 // Ultra 按最高档 max_20x 发，只是显示名不同。
@@ -28,6 +21,15 @@ export const PLANS = {
 
 export function planProfile(plan) {
   return Object.hasOwn(PLANS, plan) ? PLANS[plan] : PLANS.ultra;
+}
+
+/** 在 HTTP 回调内解析请求地址，非法输入只影响本次请求。 */
+export function localRequestUrl(target, host) {
+  try {
+    return new URL(target, "http://" + (host || "127.0.0.1"));
+  } catch {
+    return null;
+  }
 }
 
 export function runtimeConfig(env = process.env) {
@@ -48,7 +50,11 @@ export function runtimeConfig(env = process.env) {
   if (!["anthropic", "openai_responses"].includes(apiFormat)) {
     throw new Error("Unsupported Claude upstream API format");
   }
-  if (!isText(model, 512) || !model || !isText(smallModel, 512) || !smallModel ||
+  const gatewayOnly = env.CLAUDE_LOCAL_GATEWAY_ONLY === "1";
+  if (gatewayOnly && !managed) throw new Error("Gateway-only mode requires managed mode");
+  const clientToken = gatewayOnly ? env.CLAUDE_LOCAL_GATEWAY_CLIENT_TOKEN : key;
+  if (!clientToken || !isText(clientToken, 8192) || /[\r\n]/.test(clientToken) ||
+    !isText(model, 512) || !model || !isText(smallModel, 512) || !smallModel ||
     !isText(key, 8192) || /[\r\n]/.test(key)) {
     throw new Error("Invalid Claude local gateway configuration");
   }
@@ -97,7 +103,7 @@ export function runtimeConfig(env = process.env) {
   // 录制数据（.cache/ 静态资产 + mock/bootstrap.json + mock/api/* + i18n/），
   // 命中时数据面按非托管 PoC 回放；目录缺失/不完整则保持合成数据。
   const recordedDir = (() => {
-    if (!managed || !env.CLAUDE_LOCAL_RECORDED_DIR) return null;
+    if (!managed || gatewayOnly || !env.CLAUDE_LOCAL_RECORDED_DIR) return null;
     const resolved = path.resolve(env.CLAUDE_LOCAL_RECORDED_DIR);
     try {
       if (!fs.statSync(resolved).isDirectory()) return null;
@@ -107,7 +113,7 @@ export function runtimeConfig(env = process.env) {
     return resolved;
   })();
   return {
-    managed, gateway, model, smallModel, key, apiFormat,
+    managed, gateway, model, smallModel, key, clientToken, apiFormat, gatewayOnly,
     models: [...new Set([model, smallModel, ...models])],
     modelWindows,
     modelNames,
@@ -598,51 +604,6 @@ export function modelSelectors(config, selected = config.model) {
   };
 }
 
-function validateTurn(turn) {
-  return isRecord(turn) &&
-    ["humanId", "asstId", "groupId", "blockId"].every((key) => isId(turn[key])) &&
-    (turn.humanParent === undefined || isId(turn.humanParent)) &&
-    Number.isSafeInteger(turn.humanIndex) && turn.humanIndex >= 0 &&
-    Number.isSafeInteger(turn.asstIndex) && turn.asstIndex >= 0 &&
-    isText(turn.prompt) && isText(turn.text) &&
-    typeof turn.complete === "boolean" &&
-    (turn.model === undefined || isText(turn.model, 512)) &&
-    (turn.stopReason === null || isText(turn.stopReason, 128)) &&
-    isDate(turn.created);
-}
-
-function validateConversation(conv) {
-  return isRecord(conv) && isId(conv.uuid) && isText(conv.name, 4096) &&
-    (conv.model === undefined || isText(conv.model, 512)) &&
-    isDate(conv.created_at) && isDate(conv.updated_at) &&
-    Number.isSafeInteger(conv.nextIndex) && conv.nextIndex >= 0 &&
-    (conv.leafMessageId === null || isId(conv.leafMessageId)) &&
-    (conv.project_uuid === undefined || conv.project_uuid === null || isId(conv.project_uuid)) &&
-    Array.isArray(conv.turns) && conv.turns.length <= 10000 && conv.turns.every(validateTurn) &&
-    Array.isArray(conv.chat_messages) && conv.chat_messages.length <= 20000 &&
-    conv.chat_messages.every((message) => isRecord(message) && isId(message.uuid) &&
-      ["human", "assistant"].includes(message.sender) && isText(message.text) &&
-      Number.isSafeInteger(message.index) && message.index >= 0 && isDate(message.created_at) &&
-      (message.parent_message_uuid === null || isId(message.parent_message_uuid)));
-}
-
-function validateNotifications(entry) {
-  if (!isRecord(entry) || !isId(entry.org) || !isRecord(entry.value)) return false;
-  const state = entry.value;
-  if (!isRecord(state.preferences) || !isRecord(state.preferences.feature_preference) ||
-    !isRecord(state.effective_preferences) || !isRecord(state.push_reachability)) return false;
-  const reachability = state.push_reachability;
-  if (typeof reachability.has_active_channel !== "boolean" ||
-    !Array.isArray(reachability.platforms) || reachability.platforms.length > 64 ||
-    !reachability.platforms.every((platform) => isText(platform, 128)) ||
-    !(reachability.most_recent_token_refresh === null || isDate(reachability.most_recent_token_refresh))) return false;
-  return [state.preferences.feature_preference, state.effective_preferences].every((features) =>
-    Object.entries(features).length <= 512 && Object.entries(features).every(([feature, channels]) =>
-      isText(feature, 256) && isRecord(channels) && Object.entries(channels).every(([key, value]) =>
-        ["enable_push", "enable_email"].includes(key) ? typeof value === "boolean" :
-          ["push_source", "email_source"].includes(key) && isText(value, 64))));
-}
-
 /**
  * 本机和局域网里的地址。出站代理是按「怎么连 claude.ai」选出来的，系统代理的例外名单没带过来：
  * 局域网里的上游（NAS、另一台机器上的网关）不能绕去代理，代理软件开着全局模式时会连不上。
@@ -652,80 +613,4 @@ export function isLocalNetworkHost(hostname) {
   if (host === "localhost" || host.endsWith(".local") || !/[.:]/.test(host)) return true;
   if (net.isIPv4(host)) return /^(?:10|127)\.|^192\.168\.|^169\.254\.|^172\.(?:1[6-9]|2\d|3[01])\./.test(host);
   return net.isIPv6(host) && (host === "::1" || /^(?:f[cd]|fe[89ab])/.test(host));
-}
-
-/**
- * `plugins`：装上的插件，id → 安装时那份目录记录。`connectors`：添加的连接器，uuid → 记录（含登录令牌）。
- * `projects`：项目，uuid → 记录（知识正文和文件不在这里，见 projects.mjs）。旧状态文件没有这几项。
- */
-export function createStateStore(file, conversations, notifications, warn = () => {}, plugins = new Map(), connectors = new Map(), projects = new Map()) {
-  let timer;
-  let disabled = false;
-  if (file && fs.existsSync(file)) {
-    try {
-      if (fs.statSync(file).size > MAX_STATE_BYTES) throw new Error("State exceeds size limit");
-      const state = JSON.parse(fs.readFileSync(file, "utf8"));
-      if (!isRecord(state) || state.version !== 1 || !Array.isArray(state.conversations) ||
-        state.conversations.length > 2000 || !state.conversations.every(validateConversation) ||
-        !Array.isArray(state.notifications) || state.notifications.length > 2000 ||
-        !state.notifications.every(validateNotifications) ||
-        !(state.plugins === undefined || Array.isArray(state.plugins) && state.plugins.length <= 500 &&
-          state.plugins.every(installablePlugin)) ||
-        !(state.connectors === undefined || Array.isArray(state.connectors) && state.connectors.length <= 500 &&
-          state.connectors.every(validConnector)) ||
-        !(state.projects === undefined || Array.isArray(state.projects) && state.projects.length <= 2000 &&
-          state.projects.every(validProject))) throw new Error("Invalid state contract");
-      for (const conv of state.conversations) {
-        // 中断的请求不自动重发，避免重启后重复计费或执行。
-        for (const turn of conv.turns) {
-          if (!turn.complete) {
-            turn.complete = true;
-            turn.stopReason = "interrupted";
-          }
-          turn.replyStarted = false;
-          turn.created = new Date(turn.created);
-        }
-        conversations.set(conv.uuid, conv);
-      }
-      for (const entry of state.notifications) notifications.set(entry.org, entry.value);
-      for (const entry of state.plugins ?? []) plugins.set(entry.id, entry);
-      for (const entry of state.connectors ?? []) connectors.set(entry.uuid, entry);
-      for (const entry of state.projects ?? []) projects.set(entry.uuid, entry);
-    } catch {
-      disabled = true;
-      warn("Local conversation state is invalid; the original file was preserved");
-    }
-  }
-  const flush = () => {
-    clearTimeout(timer);
-    timer = undefined;
-    if (!file || disabled) return;
-    let temporary;
-    try {
-      const body = Buffer.from(JSON.stringify({
-        version: 1,
-        conversations: [...conversations.values()],
-        notifications: [...notifications].map(([org, value]) => ({ org, value })),
-        plugins: [...plugins.values()],
-        connectors: [...connectors.values()],
-        projects: [...projects.values()],
-      }));
-      if (body.length > MAX_STATE_BYTES) throw new Error("State exceeds size limit");
-      fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-      temporary = `${file}.${process.pid}.${crypto.randomUUID()}.tmp`;
-      fs.writeFileSync(temporary, body, { mode: 0o600 });
-      fs.renameSync(temporary, file);
-      fs.chmodSync(file, 0o600);
-    } catch {
-      warn("Local conversation state could not be saved");
-    }
-  };
-  return {
-    flush,
-    changed() {
-      if (!file || disabled || timer) return;
-      timer = setTimeout(flush, 250);
-      timer.unref();
-    },
-  };
 }

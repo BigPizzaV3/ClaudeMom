@@ -25,35 +25,20 @@ import crypto from "node:crypto";
 import { Duplex } from "node:stream";
 import zlib from "node:zlib";
 import { fileURLToPath } from "node:url";
-import { ConnectorError, connectorRecord, createConnectorService } from "./connectors.mjs";
-import { createConversationService } from "./conversation-service.mjs";
-import { isPatchedStartupAsset, startupAssets } from "./scripts/patch-dictation-start.mjs";
-import { createGatewayStreamParser, createStateStore, gatewayBetaHeader, gatewayBody, gatewayHttpError, gatewayModel, gatewayTarget, isPrivateFile, localSessionKey, mergePoolModels, modelList, modelSelectors, isLocalNetworkHost, modelWindow, opencodeSessionHeaders, planProfile, requestSessionId, runtimeConfig } from "./runtime.mjs";
+import { createGatewayStreamParser, gatewayBetaHeader, gatewayBody, gatewayHttpError, gatewayModel, gatewayTarget, isPrivateFile, localSessionKey, localRequestUrl, mergePoolModels, modelList, modelSelectors, isLocalNetworkHost, modelWindow, opencodeSessionHeaders, planProfile, requestSessionId, runtimeConfig } from "./runtime.mjs";
 import { responsesRequest } from "./gateway.mjs";
-import { createOfficialAssets, createFrameAssets, loadCoworkSystemPrompt } from "./official-assets.mjs";
-import { createArtifactService } from "./artifacts.mjs";
-import { createRemoteBridge, rewriteSystemModelHint } from "./remote-bridge.mjs";
-import { EXTENSION_PREFIX, PAGE_PACKAGE_PREFIX, PAGE_RUNTIME_PATH, createExtensions, createPagePlan } from "./extensions.mjs";
-import { createBackendHost, defaultRunnerPath } from "./ext-backend.mjs";
-import { PAGE_API_PREFIX, createPageApi } from "./page-api.mjs";
-import { DIRECTORY_MARKETPLACE, installablePlugin, installedDirectoryRecord, libraryItem, pluginRecord, pluginRepository, zipSubtree } from "./plugins.mjs";
-import { createBlobStore, createProjectApi, withProjectContext, withProjectMessages } from "./projects.mjs";
-import { createSkillService } from "./skills.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const runtime = runtimeConfig();
-const officialAssets = runtime.managed
-  ? createOfficialAssets(process.env.CLAUDE_LOCAL_DESKTOP_RESOURCES)
-  : null;
-const frameAssets = createFrameAssets(process.env.CLAUDE_LOCAL_DESKTOP_RESOURCES);
+// Linux 3p 只开放健康检查、模型列表、推理和计数，并用独立客户端令牌鉴权。
+// 网关不加载页面、扩展或会话存储，也不需要本地 CA 或 CONNECT 代理。
+const { gatewayOnly } = runtime;
+const REMOTE_CONTROL_ENABLED = !gatewayOnly && process.env.CLAUDE_LOCAL_REMOTE_CONTROL === "1";
 const LOCALIZATION_SHIM_PATH = "/__codex_plus/claude-localization.js";
-const localizationShim = runtime.managed && !runtime.recordedDir && runtime.localization
-  ? fs.readFileSync(path.join(here, "page-shim.js"))
-  : null;
 
 const LOCAL_CATALOG_VERSION = "local.local";
 
-function addLocalizationShim(html, officialLocales) {
+function addLocalizationShim(html, officialLocales, localizationShim) {
   if (!localizationShim) return html;
   const head = /<head\b[^>]*>/i.exec(html);
   const headEnd = /<\/head\s*>/i.exec(html);
@@ -91,44 +76,13 @@ function addLocalizationShim(html, officialLocales) {
   return `${html.slice(0, contentStart)}${withoutMeta.slice(0, insertAt)}${additions}${withoutMeta.slice(insertAt)}${html.slice(headEnd.index)}`;
 }
 
-const officialShell = runtime.managed && officialAssets
-  ? addLocalizationShim(officialAssets.indexHtml, officialAssets.i18nLocales)
-  : null;
-
-// 页面扩展（见 extensions.mjs）：启用中的扩展的 js / css 以同源地址插进页面外壳，每次请求现读。
-const extensions = runtime.managed && runtime.extensionDirs.length && runtime.extensionsState
-  ? createExtensions({ dirs: runtime.extensionDirs.map((dir) => path.resolve(dir)), stateFile: runtime.extensionsState })
-  : null;
-
-// Codex++ 拓展包（codexpp.json）：页面运行时和每个包各是一个同源脚本，内容来自宿主程序写的注入计划（见 extensions.mjs）。
-// 页面经 /__codex_plus/api/v1/ 调后台（见 page-api.mjs）；令牌每次启动现生成，随运行时脚本下发。
-const pagePlan = runtime.managed && runtime.pagePlan
-  ? createPagePlan({ planFile: path.resolve(runtime.pagePlan), isPrivate: isPrivateFile })
-  : null;
-const PAGE_TOKEN = crypto.randomBytes(32).toString("hex");
-const backendHost = pagePlan
-  ? createBackendHost({ runner: defaultRunnerPath(path.dirname(fileURLToPath(import.meta.url))), log: (...a) => log(...a) })
-  : null;
-const pageApi = pagePlan
-  ? createPageApi({
-    plan: pagePlan,
-    backends: backendHost,
-    token: PAGE_TOKEN,
-    origins: new Set(["https://claude.ai", "https://claude.com"]),
-    statusFile: runtime.pageStatus ? path.resolve(runtime.pageStatus) : "",
-    hostReceipt: runtime.extHostReceipt ? path.resolve(runtime.extHostReceipt) : "",
-    isPrivate: isPrivateFile,
-    log: (...a) => log(...a),
-  })
-  : null;
-
 // 插在官方脚本之前（有本地化 shim 时在它之后），这样扩展能赶在页面脚本前做事（比如包一层 fetch）。
 // 页面脚本带 nonce 时抄给我们的标签：线上外壳的 CSP 按 nonce 放行脚本。
 // 拓展包的脚本带 defer：等页面解析完再按顺序执行（那时 <body> 已经在了），仍然早于官方的模块脚本。
 function addExtensions(body) {
   const assets = [
-    ...(extensions?.assets() ?? []),
-    ...(pagePlan?.scripts() ?? []).map((href) => ({ type: "script", href, defer: true })),
+    ...(pageServices.extensions?.assets() ?? []),
+    ...(pageServices.pagePlan?.scripts() ?? []).map((href) => ({ type: "script", href, defer: true })),
   ];
   if (!assets.length) return body;
   const html = Buffer.isBuffer(body) ? body.toString("utf8") : body;
@@ -167,7 +121,7 @@ const CACHE_DIR = process.env.CLAUDE_LOCAL_CACHE_DIR || path.join(here, ".cache"
 // POC_DIR 只在两类来源下启用：显式 dev 覆盖（CLAUDE_LOCAL_RECORDED_DIR），
 // 或由后端 install_assets 写入代理旁的内嵌模板（mock/.codex-plus-template 标记）。
 // 代理目录里来历不明的 mock 一律忽略（托管测试用 privateFixture 守住这条）。
-const TRUSTED_TEMPLATE = fs.existsSync(path.join(here, "mock", ".codex-plus-template"));
+const TRUSTED_TEMPLATE = !gatewayOnly && fs.existsSync(path.join(here, "mock", ".codex-plus-template"));
 const POC_DIR = runtime.recordedDir || (TRUSTED_TEMPLATE ? here : null);
 // 模板按录制版本放在 mock/<build>/（每个前端版本一组接口数据 + 页面外壳）。设置里选了哪个用哪个，
 // 没选或选的已经下架就用最新的（按外壳里的 data-build-timestamp）。没有版本目录时是旧的平铺布局
@@ -202,10 +156,6 @@ const POC_I18N = path.join(POC_DIR ?? here, "i18n");
 // 托管模式在存在 PoC 数据（dev 录制目录或安装的内嵌 mock 模板）时走 PoC 数据路径；
 // 完全没有模板数据时保持合成兜底（officialShell/localBootstrap + 状态告警）。
 const dataManaged = runtime.managed && !POC_DIR;
-// 页面外壳用本机 Claude 自带的版本（ion-dist）：资源都在本地，不用每逢线上换版本就补拉上千个文件，
-// 首次启动也不依赖能连上 claude.ai。只在没有模板数据时这样用：本机这份是 Claude 第三方模式的界面，
-// 配上按 claude.ai 录制的模板数据对不上；要用它请选「本机版」界面（第三方模式启动）。
-const useOfficialShell = Boolean(officialShell) && dataManaged;
 // 模板自带的页面外壳（mock/shell.html）：与模板数据同一次录制、同一个前端版本。
 // 有它时主站的页面导航一律用它，不看缓存、不去线上抓：线上页面会换版本，
 // 配上按旧版本录制的模板就会界面错乱、Code 页卡在加载（新用户没有缓存时必然拿到线上版本）。
@@ -242,119 +192,119 @@ let listeningPort = PORT;
 let persistenceWarning = null;
 
 if (!Number.isInteger(PORT) || PORT < 0 || PORT > 65535) throw new Error("Invalid Claude local proxy port");
-if (runtime.managed && (!READY_FILE || !STATE_FILE)) throw new Error("Managed Claude requires runtime state paths");
-if (runtime.managed && !officialAssets) throw new Error("Managed Claude requires the original Claude Desktop resources path");
+if (runtime.managed && (!READY_FILE || (!gatewayOnly && !STATE_FILE))) throw new Error("Managed Claude requires runtime state paths");
 
-fs.mkdirSync(CACHE_DIR, { recursive: true });
-
-const key = fs.readFileSync(path.join(CA_DIR, "server.key"));
-const cert = fs.readFileSync(path.join(CA_DIR, "server.crt"));
-const ctx = tls.createSecureContext({ key, cert });
+if (!gatewayOnly) fs.mkdirSync(CACHE_DIR, { recursive: true });
 
 // ── mock 数据 ────────────────────────────────────────────────
 // 显示给 Claude 的账号信息：用户名、邮箱与套餐来自本地设置。
 const plan = planProfile(runtime.plan);
 const displayName = runtime.displayName;
 const isMax = plan.capabilities.includes("claude_max");
-const ACCOUNT = {
-  id: "c46bd1eb-fbbf-4e5a-9bb3-5ebe8521eb54",
-  uuid: "c46bd1eb-fbbf-4e5a-9bb3-5ebe8521eb54",
-  email: runtime.email,
-  name: displayName,
-  full_name: displayName,
-  plan_type: plan.plan,
-  plan: plan.plan,
-  tier: plan.plan,
-  user_tier: plan.plan,
-  plan_tier: plan.plan,
-  entitlement_tier: plan.plan,
-  membership_plan: plan.plan,
-  plan_display_name: plan.label,
-  plan_display_label: plan.label,
-  subscription: { plan: plan.plan, status: "active" },
-  is_max: isMax,
-  has_claude_max: isMax,
-  capabilities: [
-    "chat",
-    "projects",
-    "artifacts",
-    "computer_use",
-    "research",
-    "connectors",
-    "claude_code",
-    "cowork",
-  ],
-  settings: { ...(runtime.localization ? { locale: "zh-Hans" } : {}), theme: "system" },
-};
+const { ACCOUNT, ORG, BOOTSTRAP } = gatewayOnly ? {} : createMockAccount();
 
-const ORG = {
-  uuid: "e0e877d3-8475-44a1-a501-4fc431b085ab",
-  id: "e0e877d3-8475-44a1-a501-4fc431b085ab",
-  name: "Local",
-  organization_type: "personal",
-  raven_type: "personal",
-  plan_type: plan.plan,
-  plan: plan.plan,
-  tier: plan.plan,
-  user_tier: plan.plan,
-  plan_tier: plan.plan,
-  entitlement_tier: plan.plan,
-  membership_plan: plan.plan,
-  capabilities: [
-    "chat",
-    ...plan.capabilities,
-    "projects",
-    "artifacts",
-    "computer_use",
-    "research",
-    "connectors",
-    "claude_code",
-    "cowork",
-    "compliance_api",
-  ],
-  billing_type: "stripe_subscription",
-  is_personal: true,
-  settings: {},
-  visibility_status: "active",
-  parent_organization_uuid: null,
-  rate_limit_tier: plan.rateLimitTier,
-  analytics_subscription_plan: plan.analytics,
-  plan_display_name: plan.label,
-  plan_display_label: plan.label,
-  has_hosted_code_environments: false,
-  claude_ai_bootstrap_models_config: runtime.models.map((model) => ({
-    model, name: runtime.modelNames?.[model]?.name || model, description: runtime.modelNames?.[model]?.description || "", paprika_modes: [], thinking_modes: [],
-    hard_limit: modelWindow(runtime, model),
-    context_window: modelWindow(runtime, model),
-  })),
-  created_at: "2026-01-01T00:00:00Z",
-};
-
-const BOOTSTRAP = {
-  account: ACCOUNT,
-  user: ACCOUNT,
-  organization: ORG,
-  organizations: [ORG],
-  memberships: [{ uuid: "11111111-2222-4333-8444-555555555556", organization: ORG, role: "admin", status: "active", seat_tier: "full_member", email_address: ACCOUNT.email, created_at: "2025-01-01T00:00:00Z", updated_at: "2025-01-01T00:00:00Z" }],
-  statsig: { user: { userID: ACCOUNT.id }, values: {}, dynamic_configs: {}, feature_gates: {} },
-  feature_flags: Object.fromEntries(
-    [
-      "computer_use",
-      "computer_use_rollout",
+function createMockAccount() {
+  const ACCOUNT = {
+    id: "c46bd1eb-fbbf-4e5a-9bb3-5ebe8521eb54",
+    uuid: "c46bd1eb-fbbf-4e5a-9bb3-5ebe8521eb54",
+    email: runtime.email,
+    name: displayName,
+    full_name: displayName,
+    plan_type: plan.plan,
+    plan: plan.plan,
+    tier: plan.plan,
+    user_tier: plan.plan,
+    plan_tier: plan.plan,
+    entitlement_tier: plan.plan,
+    membership_plan: plan.plan,
+    plan_display_name: plan.label,
+    plan_display_label: plan.label,
+    subscription: { plan: plan.plan, status: "active" },
+    is_max: isMax,
+    has_claude_max: isMax,
+    capabilities: [
+      "chat",
       "projects",
       "artifacts",
+      "computer_use",
       "research",
       "connectors",
       "claude_code",
       "cowork",
-    ].map((k) => [k, true]),
-  ),
-};
-BOOTSTRAP.feature_flags.computer_use = runtime.computerUse;
-BOOTSTRAP.feature_flags.computer_use_rollout = runtime.computerUse;
-if (!runtime.computerUse) {
-  ACCOUNT.capabilities = ACCOUNT.capabilities.filter((name) => name !== "computer_use");
-  ORG.capabilities = ORG.capabilities.filter((name) => name !== "computer_use");
+    ],
+    settings: { ...(runtime.localization ? { locale: "zh-Hans" } : {}), theme: "system" },
+  };
+
+  const ORG = {
+    uuid: "e0e877d3-8475-44a1-a501-4fc431b085ab",
+    id: "e0e877d3-8475-44a1-a501-4fc431b085ab",
+    name: "Local",
+    organization_type: "personal",
+    raven_type: "personal",
+    plan_type: plan.plan,
+    plan: plan.plan,
+    tier: plan.plan,
+    user_tier: plan.plan,
+    plan_tier: plan.plan,
+    entitlement_tier: plan.plan,
+    membership_plan: plan.plan,
+    capabilities: [
+      "chat",
+      ...plan.capabilities,
+      "projects",
+      "artifacts",
+      "computer_use",
+      "research",
+      "connectors",
+      "claude_code",
+      "cowork",
+      "compliance_api",
+    ],
+    billing_type: "stripe_subscription",
+    is_personal: true,
+    settings: {},
+    visibility_status: "active",
+    parent_organization_uuid: null,
+    rate_limit_tier: plan.rateLimitTier,
+    analytics_subscription_plan: plan.analytics,
+    plan_display_name: plan.label,
+    plan_display_label: plan.label,
+    has_hosted_code_environments: false,
+    claude_ai_bootstrap_models_config: runtime.models.map((model) => ({
+      model, name: runtime.modelNames?.[model]?.name || model, description: runtime.modelNames?.[model]?.description || "", paprika_modes: [], thinking_modes: [],
+      hard_limit: modelWindow(runtime, model),
+      context_window: modelWindow(runtime, model),
+    })),
+    created_at: "2026-01-01T00:00:00Z",
+  };
+
+  const BOOTSTRAP = {
+    account: ACCOUNT,
+    user: ACCOUNT,
+    organization: ORG,
+    organizations: [ORG],
+    memberships: [{ uuid: "11111111-2222-4333-8444-555555555556", organization: ORG, role: "admin", status: "active", seat_tier: "full_member", email_address: ACCOUNT.email, created_at: "2025-01-01T00:00:00Z", updated_at: "2025-01-01T00:00:00Z" }],
+    statsig: { user: { userID: ACCOUNT.id }, values: {}, dynamic_configs: {}, feature_gates: {} },
+    feature_flags: Object.fromEntries(
+      [
+        "computer_use",
+        "computer_use_rollout",
+        "projects",
+        "artifacts",
+        "research",
+        "connectors",
+        "claude_code",
+        "cowork",
+      ].map((k) => [k, true]),
+    ),
+  };
+  BOOTSTRAP.feature_flags.computer_use = runtime.computerUse;
+  BOOTSTRAP.feature_flags.computer_use_rollout = runtime.computerUse;
+  if (!runtime.computerUse) {
+    ACCOUNT.capabilities = ACCOUNT.capabilities.filter((name) => name !== "computer_use");
+    ORG.capabilities = ORG.capabilities.filter((name) => name !== "computer_use");
+  }
+  return { ACCOUNT, ORG, BOOTSTRAP };
 }
 
 // 读取录制到的真实 bootstrap 作为模板（capture.mjs 产出）
@@ -373,7 +323,7 @@ function loadRecordedBootstrap() {
   return null;
 }
 
-const RECORDED_BOOTSTRAP = loadRecordedBootstrap();
+const RECORDED_BOOTSTRAP = gatewayOnly ? null : loadRecordedBootstrap();
 
 // Cowork 的系统提示词由官方桌面端通过 system_prompts.cowork_system_prompt 下发。
 // 本地 mock 缺这一项时，渲染端拿到的提示词是空的，会直接报「Cowork 目前不可用」。
@@ -390,7 +340,7 @@ const FALLBACK_COWORK_SYSTEM_PROMPT = [
 let coworkSystemPromptCache;
 function coworkSystemPrompt() {
   if (coworkSystemPromptCache !== undefined) return coworkSystemPromptCache;
-  const prompt = loadCoworkSystemPrompt(process.env.CLAUDE_LOCAL_DESKTOP_RESOURCES, process.env.CLAUDE_LOCAL_COWORK_PROMPT_FILE);
+  const prompt = pageServices.assetModule.loadCoworkSystemPrompt(process.env.CLAUDE_LOCAL_DESKTOP_RESOURCES, process.env.CLAUDE_LOCAL_COWORK_PROMPT_FILE);
   coworkSystemPromptCache = prompt || FALLBACK_COWORK_SYSTEM_PROMPT;
   return coworkSystemPromptCache;
 }
@@ -409,7 +359,7 @@ function coworkSystemPrompts() {
 // i18n 字典：.cache 里录制过的真实翻译文件（url 形如 claude.ai/i18n/s/zh-Hans.json?v=...）
 const i18nMap = (() => {
   const m = new Map(); // pathname -> abs body file
-  if (dataManaged) return m;
+  if (gatewayOnly || dataManaged) return m;
   try {
     for (const f of fs.readdirSync(READ_CACHE)) {
       if (!f.endsWith(".json")) continue;
@@ -534,7 +484,7 @@ function jsonWithActiveOrg(res, obj, code = 200) {
 
 function health() {
   return {
-    instanceId: INSTANCE_ID, pid: process.pid, port: listeningPort, mode: MODE,
+    instanceId: INSTANCE_ID, pid: process.pid, port: listeningPort, mode: MODE, gatewayOnly,
     lastClientAt, ...(persistenceWarning ? { warning: persistenceWarning } : {}),
   };
 }
@@ -571,23 +521,6 @@ const CONNECTORS = new Map(); // 连接器 uuid → 记录（见 connectors.mjs�
 const PROJECTS = new Map(); // 项目 uuid → 记录（见 projects.mjs）
 const OAUTH_CODE_SCOPES = new Map(); // 本地 OAuth authorize 签发的 code → scope
 let DEVICE_ROW = null; // Code 模式注册的设备行 {id, k, ...}
-const stateStore = createStateStore(STATE_FILE, CONV_STATE, NOTIFICATION_SETTINGS, (warning) => {
-  persistenceWarning = warning;
-  console.error(warning);
-}, INSTALLED_PLUGINS, CONNECTORS, PROJECTS);
-const projectApi = createProjectApi({
-  projects: PROJECTS,
-  // 项目知识的正文和上传的文件放在状态文件旁边，不进状态文件。
-  blobs: createBlobStore(STATE_FILE ? path.join(path.dirname(STATE_FILE), "project-files") : null),
-  account: ACCOUNT,
-  changed: () => stateStore.flush(),
-  conversations: () => [...CONV_STATE.values()],
-  conversationRecord: (conv) => convToRest(conv),
-  removeConversation: (uuid) => CONV_STATE.delete(uuid),
-  json,
-  readBody,
-  decodeJsonBody,
-});
 
 function claudeAppDataDir() {
   if (process.platform === "win32") {
@@ -599,7 +532,7 @@ function claudeAppDataDir() {
   return path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), ".config"), "Claude");
 }
 
-const ARTIFACT_ROOT = process.env.CLAUDE_LOCAL_ARTIFACT_ROOT || path.join(
+const ARTIFACT_ROOT = gatewayOnly ? null : process.env.CLAUDE_LOCAL_ARTIFACT_ROOT || path.join(
   claudeAppDataDir(),
   "typed-artifacts",
   ACCOUNT.uuid.replace(/-/g, "").slice(0, 8),
@@ -608,47 +541,6 @@ const ARTIFACT_ROOT = process.env.CLAUDE_LOCAL_ARTIFACT_ROOT || path.join(
 const FRAME_ROOT = process.env.CLAUDE_LOCAL_FRAME_ROOT || (
   STATE_FILE ? path.join(path.dirname(STATE_FILE), "frame-runtime") : path.join(here, "frame-runtime")
 );
-const FRAME_ASSETS_AVAILABLE = Boolean(officialAssets?.read?.("/frame-shell.html"));
-const artifactService = createArtifactService({
-  artifactRoot: ARTIFACT_ROOT,
-  frameRoot: FRAME_ROOT,
-  origin: "https://claude.ai",
-  officialAssets,
-  frameAssets,
-  localAccount: ACCOUNT,
-  log,
-});
-const SKILLS_ROOT = process.env.CLAUDE_LOCAL_SKILLS_ROOT || (
-  STATE_FILE ? path.join(path.dirname(STATE_FILE), "skills") : path.join(here, "skills")
-);
-const skillService = createSkillService({ stateDir: SKILLS_ROOT, log });
-
-const REMOTE_CONTROL_ENABLED = process.env.CLAUDE_LOCAL_REMOTE_CONTROL === "1";
-const remoteStateFile = process.env.CLAUDE_LOCAL_STATE_FILE
-  ? path.join(path.dirname(process.env.CLAUDE_LOCAL_STATE_FILE), "remote-bridge-state.json")
-  : null;
-const remoteBridge = createRemoteBridge({
-  apiBaseUrl: "https://api.anthropic.com",
-  ...(remoteStateFile ? { stateFile: remoteStateFile } : {}),
-  getModels: () => ({
-    defaultModel: runtime.model,
-    models: runtime.models.map((id) => ({
-      id,
-      name: runtime.modelNames?.[id]?.name || id,
-    })),
-  }),
-  ...(process.env.CLAUDE_LOCAL_REMOTE_TOKEN ? { accessToken: process.env.CLAUDE_LOCAL_REMOTE_TOKEN } : {}),
-  ...(process.env.CLAUDE_LOCAL_REMOTE_POLL_MS ? { pollTimeoutMs: Number(process.env.CLAUDE_LOCAL_REMOTE_POLL_MS) } : {}),
-  log,
-});
-if (REMOTE_CONTROL_ENABLED) {
-  const remotePort = Number(process.env.CLAUDE_LOCAL_REMOTE_PORT ?? 0);
-  const remoteHost = process.env.CLAUDE_LOCAL_REMOTE_HOST || "127.0.0.1";
-  remoteBridge.startMobileServer({
-    port: Number.isFinite(remotePort) && remotePort >= 0 ? remotePort : 0,
-    host: remoteHost,
-  }).catch((error) => console.error(`remote-bridge mobile server failed: ${error.message}`));
-}
 
 function ensureConv(uuid) {
   if (!CONV_STATE.has(uuid)) {
@@ -665,22 +557,10 @@ function ensureConv(uuid) {
       leafMessageId: null,
       model: runtime.model,
     });
-    stateStore.changed();
+    pageServices.stateStore.changed();
   }
   return CONV_STATE.get(uuid);
 }
-
-// claudeai-rpc 服务：StreamTimeline / PerformAction / 其余 ConversationService 方法
-const conversationService = createConversationService({
-  ensureConv,
-  listConvs: () => [...CONV_STATE.values()],
-  log,
-  onChange: (flush) => flush ? stateStore.flush() : stateStore.changed(),
-  request: (target, options, callback) => gatewayRequest(target, options, callback),
-  projectContext: (conv) => projectApi.context(conv.project_uuid),
-  hasProject: (uuid) => projectApi.has(uuid),
-  artifacts: artifactService,
-});
 
 function pushMessage(conv, msg) {
   const index = conv.chat_messages.length;
@@ -698,11 +578,11 @@ function pushMessage(conv, msg) {
   conv.chat_messages.push(m);
   conv.current_leaf_message_uuid = m.uuid;
   conv.updated_at = now();
-  stateStore.changed();
+  pageServices.stateStore.changed();
   return m;
 }
 
-const FAKE_ACCOUNT = {
+const FAKE_ACCOUNT = gatewayOnly ? null : {
   uuid: ACCOUNT.id,
   id: ACCOUNT.id,
   email: ACCOUNT.email,
@@ -913,7 +793,7 @@ function localBootstrap() {
     served_copy: {},
     gated_messages: { messages: {}, gates: [], locale: runtime.localization ? "zh-Hans" : "en-US" },
     gated_imports: {},
-    ...(officialAssets ? { gated_imports_build_id: officialAssets.buildId } : {}),
+    ...(pageServices.officialAssets ? { gated_imports_build_id: pageServices.officialAssets.buildId } : {}),
   });
 }
 
@@ -1013,7 +893,7 @@ function localCodeApi(req, res, url, p) {
     return true;
   }
   if (p === "/api/frame/contract/latest") {
-    json(res, artifactService.latestContract());
+    json(res, pageServices.artifactService.latestContract());
     return true;
   }
   if (p === "/api/directory/server-urls") {
@@ -1087,11 +967,11 @@ function resolvedBootstrap() {
   allowProjectImages(result, template);
   forceProjects(result, template);
   result.current_user_access = applyArtifactAccess(result.current_user_access ?? localUserAccess());
-  result.gated_messages = withProjectMessages(result.gated_messages);
-  if (useOfficialShell) {
+  result.gated_messages = pageServices.projectModule.withProjectMessages(result.gated_messages);
+  if (pageServices.useOfficialShell) {
     // 模板里的 gated_imports 是录制时线上版本的分块清单，与本机外壳对不上：换成本机版本。
     result.gated_imports = {};
-    result.gated_imports_build_id = officialAssets.buildId;
+    result.gated_imports_build_id = pageServices.officialAssets.buildId;
   }
   mergePoolModels(result, runtime);
   resolvedBootstrapCache = result;
@@ -1344,7 +1224,7 @@ function mockApi(req, res, url) {
 
   // Artifacts：frame 列表/类型/文档/新建 和 claude-artifacts MCP。
   // 必须在通用 /api/frame/* 兜底之前，否则会先落到空 pageShape。
-  if (artifactService.handleFrameApi(method, url, req, res)) return;
+  if (pageServices.artifactService.handleFrameApi(method, url, req, res)) return;
   if (method === "POST" && p === "/api/artifacts/mcp") return serveArtifactsMcp(req, res, url, url.hostname);
 
   // Code 的上下文来自 CLI model_selector，不读取网页的 hard_limit。
@@ -1398,7 +1278,7 @@ function mockApi(req, res, url) {
   }
 
   const skillOrgRoute = /^\/api\/organizations\/[^/]+\/(skills(?:\/.*)?)$/.exec(p)?.[1];
-  if (skillOrgRoute && skillService.handleSkillApi(req, res, url, skillOrgRoute, { recordedSkills: loadRecordedSkills() })) {
+  if (skillOrgRoute && pageServices.skillService.handleSkillApi(req, res, url, skillOrgRoute, { recordedSkills: loadRecordedSkills() })) {
     return;
   }
 
@@ -1544,10 +1424,10 @@ function mockApi(req, res, url) {
     return json(res, { invoices: [], next_page: null });
   }
   if (method === "GET" && /^\/api\/organizations\/[^/]+\/user_artifacts$/.test(p)) {
-    return json(res, { artifacts: artifactService.artifacts.listArtifacts() });
+    return json(res, { artifacts: pageServices.artifactService.artifacts.listArtifacts() });
   }
   if (method === "GET" && /^\/api\/organizations\/[^/]+\/user_artifacts\/count$/.test(p)) {
-    return json(res, { count: artifactService.artifacts.listArtifacts().length });
+    return json(res, { count: pageServices.artifactService.artifacts.listArtifacts().length });
   }
   // /api/frame/frames[/external] 已由 mockApi 开头的 artifactService.handleFrameApi 处理。
   const notifications = p.match(/^\/api\/organizations\/([^/]+)\/notification\/preferences$/);
@@ -1587,7 +1467,7 @@ function mockApi(req, res, url) {
           };
         }
       }
-      stateStore.changed();
+      pageServices.stateStore.changed();
       return json(res, state);
     });
   }
@@ -1599,7 +1479,7 @@ function mockApi(req, res, url) {
   }
   if (pluginApi(req, res, url, p)) return;
   if (connectorApi(req, res, url, p)) return;
-  if (projectApi.handle(req, res, url, p)) return;
+  if (pageServices.projectApi.handle(req, res, url, p)) return;
   if (localCodeApi(req, res, url, p)) return;
 
   // 分页/列表类接口：客户端会 flatMap 取 .items/.data，回 {} 会出 [undefined] 元素
@@ -1652,8 +1532,8 @@ function mockApi(req, res, url) {
       has_more: cursor + limit < rows.length,
     });
   }
-  if (projectApi.handleChannels(req, res, url, p)) return;
-  if (remoteBridge.handleBridgeApi(req, res, url, "https://api.anthropic.com")) return;
+  if (pageServices.projectApi.handleChannels(req, res, url, p)) return;
+  if (pageServices.remoteBridge.handleBridgeApi(req, res, url, "https://api.anthropic.com")) return;
   // 兜底其他 /v1/* EventSource，避免误回 application/json 中断桌面端连接。
   const wantsSse = req.headers.accept?.includes("text/event-stream");
   if (wantsSse && /^\/v1\//.test(p)) {
@@ -1830,14 +1710,14 @@ function mockApi(req, res, url) {
         const targetProjectId = typeof body.project_uuid === "string" && body.project_uuid
           ? body.project_uuid
           : (typeof body.chat_project_id === "string" ? body.chat_project_id : "");
-        if (projectApi.has(targetProjectId)) {
+        if (pageServices.projectApi.has(targetProjectId)) {
           conv.project_uuid = targetProjectId;
-          stateStore.flush();
+          pageServices.stateStore.flush();
         }
         if (typeof body.name === "string" && body.name.trim()) {
           conv.name = body.name.trim().slice(0, 200);
           conv.updated_at = now();
-          stateStore.flush();
+          pageServices.stateStore.flush();
         }
         return json(res, convToRest(conv), 201);
       });
@@ -1856,7 +1736,7 @@ function mockApi(req, res, url) {
         if (title) {
           conv.name = title;
           conv.updated_at = now();
-          stateStore.flush();
+          pageServices.stateStore.flush();
         }
         json(res, { title });
       }, convTitleMatch[1]);
@@ -1871,14 +1751,14 @@ function mockApi(req, res, url) {
         if (typeof body.name === "string") {
           conv.name = body.name.trim().slice(0, 200);
           conv.updated_at = now();
-          stateStore.flush();
+          pageServices.stateStore.flush();
         }
         return json(res, convToRest(conv));
       });
     }
     if (method === "DELETE") {
       CONV_STATE.delete(convMatch[1]);
-      stateStore.flush();
+      pageServices.stateStore.flush();
       res.writeHead(204, { "content-length": 0 });
       return res.end();
     }
@@ -1902,13 +1782,13 @@ function mockApi(req, res, url) {
       const model = gatewayModel(runtime, body.model || conv?.model || process.env.GATEWAY_MODEL);
       if (conv && conv.model !== model) {
         conv.model = model;
-        stateStore.changed();
+        pageServices.stateStore.changed();
       }
       // 网页版不单独建会话：第一条消息的 create_conversation_params 里带着项目。
       const projectUuid = body.create_conversation_params?.project_uuid;
-      if (conv && !conv.project_uuid && projectApi.has(projectUuid)) {
+      if (conv && !conv.project_uuid && pageServices.projectApi.has(projectUuid)) {
         conv.project_uuid = projectUuid;
-        stateStore.changed();
+        pageServices.stateStore.changed();
       }
       const sendEv = (ev, obj) => {
         res.write(`event: ${ev}\ndata: ${JSON.stringify(obj)}\n\n`);
@@ -1928,7 +1808,7 @@ function mockApi(req, res, url) {
         if ((!conv.name || conv.name === "New conversation") && prompt.trim()) {
           const compact = prompt.replace(/\s+/g, " ").trim();
           conv.name = compact.length > 30 ? `${compact.slice(0, 30)}…` : compact;
-          stateStore.changed();
+          pageServices.stateStore.changed();
         }
       }
       let acc = "";
@@ -1945,14 +1825,14 @@ function mockApi(req, res, url) {
         sendEv("message_stop", { type: "message_stop" });
         res.end();
       };
-      const payload = JSON.stringify(withProjectContext({
+      const payload = JSON.stringify(pageServices.projectModule.withProjectContext({
         model,
         max_tokens: 4096,
         stream: true,
         messages: conv ? conv.chat_messages.map((message) => ({
           role: message.sender === "human" ? "user" : "assistant", content: message.text,
         })) : [{ role: "user", content: prompt }],
-      }, projectApi.context(conv?.project_uuid)));
+      }, pageServices.projectApi.context(conv?.project_uuid)));
       const target = gatewayTarget(runtime, "/v1/messages");
       const greq = gatewayRequest(
         target,
@@ -1990,7 +1870,7 @@ function mockApi(req, res, url) {
               settled = true;
               if (conv && !conv.chat_messages.some((m) => m.uuid === asst)) {
                 pushMessage(conv, { uuid: asst, sender: "assistant", parent: human, text: acc, stop_reason: "end_turn" });
-                stateStore.flush();
+                pageServices.stateStore.flush();
               }
               sendEv("content_block_stop", { type: "content_block_stop", index: 0 });
               sendEv("message_delta", { type: "message_delta", delta: { stop_reason: "end_turn" } });
@@ -2214,7 +2094,7 @@ function forwardGateway(req, res, requestPath, raw) {
   const requested = new URL(requestPath, "http://localhost");
   if (req.method === "POST" && requested.pathname === "/v1/messages") {
     const cliSid = requestSessionId(req.headers, raw);
-    const overrideModel = remoteBridge.resolveModelOverride(cliSid);
+    const overrideModel = pageServices.remoteBridge?.resolveModelOverride(cliSid);
     let nextRaw = raw;
     if (overrideModel) {
       try {
@@ -2224,7 +2104,7 @@ function forwardGateway(req, res, requestPath, raw) {
           const friendly = runtime.modelNames?.[overrideModel]?.name || overrideModel;
           parsed.model = overrideModel;
           if (parsed.system) {
-            parsed.system = rewriteSystemModelHint(parsed.system, overrideModel, friendly);
+            parsed.system = pageServices.remoteBridgeModule.rewriteSystemModelHint(parsed.system, overrideModel, friendly);
           }
           nextRaw = Buffer.from(JSON.stringify(parsed));
           log(`remote model override (${cliSid || "single"}): ${prevModel} -> ${overrideModel} (${friendly})`);
@@ -2657,7 +2537,7 @@ async function directoryPlugin(key, address) {
   if (status === 200) {
     const parsed = JSON.parse(body.toString("utf8"));
     const row = Array.isArray(parsed?.data) ? parsed.data[0] : parsed;
-    if (installablePlugin(row)) entry = row;
+    if (pageServices.pluginModule.installablePlugin(row)) entry = row;
   }
   if (pluginLookups.size >= 500) pluginLookups.clear();
   pluginLookups.set(key, { at: Date.now(), entry });
@@ -2672,16 +2552,9 @@ function directoryPluginById(id) {
 
 function directoryPluginByName(name) {
   if (!/^[\w.-]{1,128}$/.test(name)) return null;
-  const filter = `manifest_name == '${name}' && source.marketplace_slug == '${DIRECTORY_MARKETPLACE.name}'`;
+  const filter = `manifest_name == '${name}' && source.marketplace_slug == '${pageServices.pluginModule.DIRECTORY_MARKETPLACE.name}'`;
   return directoryPlugin(`name:${name}`, `${PLUGIN_DIRECTORY_URL}?limit=1&filter=${encodeURIComponent(filter)}`);
 }
-
-const connectorService = createConnectorService({
-  connectors: CONNECTORS,
-  send: upstreamCall,
-  changed: () => stateStore.flush(),
-  redirectUri: () => `http://127.0.0.1:${listeningPort}${CONNECTOR_SIGN_IN_PATH}`,
-});
 
 /**
  * 账号侧的连接器接口（见 connectors.mjs）：添加 / 列出 / 移除、连接和登录、状态事件流、会话里的工具调用。
@@ -2691,7 +2564,7 @@ function connectorApi(req, res, url, p) {
   const method = req.method;
   const fail = (error) => {
     if (res.headersSent) return res.destroy();
-    const known = error instanceof ConnectorError;
+    const known = error instanceof pageServices.connectorModule.ConnectorError;
     json(res, {
       type: "error",
       error: {
@@ -2712,7 +2585,7 @@ function connectorApi(req, res, url, p) {
 
   // 页面拿登录结果（不带组织）。
   if (method === "GET" && p === "/api/mcp/auth_callback") {
-    return answer(() => connectorService.claim(url.searchParams.get("state") ?? "", url.searchParams.get("ticket") ?? ""));
+    return answer(() => pageServices.connectorService.claim(url.searchParams.get("state") ?? "", url.searchParams.get("ticket") ?? ""));
   }
   const route = /^\/api\/organizations\/[^/]+\/mcp\/(.+)$/.exec(p)?.[1];
   if (!route) return false;
@@ -2720,24 +2593,24 @@ function connectorApi(req, res, url, p) {
   if (method === "GET" && route === "v2/bootstrap") {
     res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-store" });
     const write = (event, data) => { if (!res.writableEnded) res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`); };
-    connectorService.stream(write).catch(() => {}).finally(() => res.end());
+    pageServices.connectorService.stream(write).catch(() => {}).finally(() => res.end());
     return true;
   }
   if (method === "GET" && route === "remote_servers_with_connection") {
-    return answer(() => connectorService.list().map((connector) => ({
-      ...connectorRecord(connector),
-      connection_state: connector.disconnected ? "user_disconnected" : connectorService.connected(connector) ? "connected" : null,
+    return answer(() => pageServices.connectorService.list().map((connector) => ({
+      ...pageServices.connectorModule.connectorRecord(connector),
+      connection_state: connector.disconnected ? "user_disconnected" : pageServices.connectorService.connected(connector) ? "connected" : null,
       connection_auth_type: null,
     })));
   }
   if (route === "remote_servers") {
-    if (method === "GET") return answer(() => connectorService.list().map(connectorRecord));
+    if (method === "GET") return answer(() => pageServices.connectorService.list().map(pageServices.connectorModule.connectorRecord));
     if (method === "POST") {
       return withBody((body) => {
-        const { connector, existing } = connectorService.create({
+        const { connector, existing } = pageServices.connectorService.create({
           name: body.name, url: body.url, directoryUuid: body.mcp_directory_server_uuid ?? body.install?.mcp_directory_server_uuid,
         });
-        return { ...connectorRecord(connector), ...(existing ? { existing: true } : {}) };
+        return { ...pageServices.connectorModule.connectorRecord(connector), ...(existing ? { existing: true } : {}) };
       });
     }
     return false;
@@ -2745,28 +2618,28 @@ function connectorApi(req, res, url, p) {
   if (method === "POST" && route === "desktop_finish/wait_ended") return answer(() => ({}));
   // 连接表单（要用户填地址或密钥的连接器）没有数据来源；404 时页面直接走普通的添加。
   if (method === "GET" && /^directory_servers\/[^/]+\/install_form$/.test(route)) {
-    return answer(() => { throw new ConnectorError("not_found", "No install form", 404); });
+    return answer(() => { throw new pageServices.connectorModule.ConnectorError("not_found", "No install form", 404); });
   }
 
   const target = /^(remote_servers|logout|start-auth|servers)\/([0-9a-f-]{36})(?:\/(.+))?$/.exec(route);
   if (!target) return false;
   const [, kind, uuid, rest] = target;
-  const connector = connectorService.get(uuid);
+  const connector = pageServices.connectorService.get(uuid);
   if (!connector) {
-    return answer(() => { throw new ConnectorError("mcp_connector_removed", "This connector was removed.", 404); });
+    return answer(() => { throw new pageServices.connectorModule.ConnectorError("mcp_connector_removed", "This connector was removed.", 404); });
   }
 
   if (kind === "remote_servers" && rest === undefined) {
-    if (method === "GET") return answer(() => connectorRecord(connector));
+    if (method === "GET") return answer(() => pageServices.connectorModule.connectorRecord(connector));
     if (method === "PUT") {
       return withBody((body) => {
-        connectorService.rename(connector, body.name);
-        return connectorRecord(connector);
+        pageServices.connectorService.rename(connector, body.name);
+        return pageServices.connectorModule.connectorRecord(connector);
       });
     }
     if (method === "DELETE") {
       return answer(() => {
-        connectorService.remove(uuid);
+        pageServices.connectorService.remove(uuid);
         return {};
       });
     }
@@ -2774,7 +2647,7 @@ function connectorApi(req, res, url, p) {
   }
   if (kind === "remote_servers" && method === "POST" && rest === "clear_cache") {
     return answer(() => {
-      connectorService.refreshStatus(connector);
+      pageServices.connectorService.refreshStatus(connector);
       return {};
     });
   }
@@ -2782,7 +2655,7 @@ function connectorApi(req, res, url, p) {
   if (kind === "remote_servers" && method === "GET" && rest === "tools") return answer(() => ({}));
   if (kind === "logout" && method === "POST" && rest === undefined) {
     return answer(() => {
-      connectorService.logout(connector);
+      pageServices.connectorService.logout(connector);
       return {};
     });
   }
@@ -2790,13 +2663,13 @@ function connectorApi(req, res, url, p) {
     return answer(() => {
       // 不带 response_format=json 的是整页跳转式登录，目的地在真正的 claude.ai 上，本地接不住。
       if (url.searchParams.get("response_format") !== "json") {
-        throw new ConnectorError("mcp_sign_in_unavailable", "This sign-in route is not available locally.");
+        throw new pageServices.connectorModule.ConnectorError("mcp_sign_in_unavailable", "This sign-in route is not available locally.");
       }
-      return connectorService.startAuth(connector, url.searchParams.get("desktop_finish") ?? "");
+      return pageServices.connectorService.startAuth(connector, url.searchParams.get("desktop_finish") ?? "");
     });
   }
   if (kind === "servers" && method === "POST" && rest === "tools/call") {
-    return withBody((body) => connectorService.callTool(connector, String(body.tool_name ?? ""), body.arguments));
+    return withBody((body) => pageServices.connectorService.callTool(connector, String(body.tool_name ?? ""), body.arguments));
   }
   if (kind === "servers" && method === "GET" && rest === "resources/list") return answer(() => ({ resources: [] }));
   if (kind === "servers" && method === "POST" && rest === "resources/read") return answer(() => ({ contents: [] }));
@@ -2822,7 +2695,7 @@ function connectorSignInCallback(res, url) {
     res.end(body);
   };
   const zh = runtime.localization;
-  connectorService.finishAuth({
+  pageServices.connectorService.finishAuth({
     state: url.searchParams.get("state") ?? "", code: url.searchParams.get("code"), error: url.searchParams.get("error"),
   }).then((result) => {
     if (!result) {
@@ -2857,7 +2730,7 @@ function pluginApi(req, res, url, p) {
   const installed = () => [...INSTALLED_PLUGINS.values()];
 
   if (method === "GET" && route === "marketplaces/list-default-marketplaces") {
-    json(res, { marketplaces: [DIRECTORY_MARKETPLACE] });
+    json(res, { marketplaces: [pageServices.pluginModule.DIRECTORY_MARKETPLACE] });
     return true;
   }
   // 市场自己的插件清单：浏览用的是公开目录，这里不重复列。
@@ -2868,7 +2741,7 @@ function pluginApi(req, res, url, p) {
   if (method === "GET" && route === "plugins/list-plugins") {
     // 桌面端分三种查：组织强制安装的、账号启用的（enabled_only）、可浏览的。只有第二种有内容。
     const enabledOnly = url.searchParams.get("enabled_only") === "true";
-    json(res, { plugins: enabledOnly ? installed().map((entry) => pluginRecord(entry, true)) : [], has_more: false });
+    json(res, { plugins: enabledOnly ? installed().map((entry) => pageServices.pluginModule.pluginRecord(entry, true)) : [], has_more: false });
     return true;
   }
   // 「您的插件 / Skills → 我的」：支持按 plugin、skill 或组合筛选；group_by_kind 交由通用空列表处理。
@@ -2882,9 +2755,9 @@ function pluginApi(req, res, url, p) {
       const pluginItems = wantPlugins
         ? installed()
             .filter((entry) => !q || [entry.name, entry.slug, entry.summary].some((text) => String(text ?? "").toLowerCase().includes(q)))
-            .map(libraryItem)
+            .map(pageServices.pluginModule.libraryItem)
         : [];
-      const skillItems = wantSkills ? skillService.libraryMineItems({ q, source }) : [];
+      const skillItems = wantSkills ? pageServices.skillService.libraryMineItems({ q, source }) : [];
       json(res, { items: [...skillItems, ...pluginItems], next_cursor: null });
       return true;
     }
@@ -2897,7 +2770,7 @@ function pluginApi(req, res, url, p) {
     if (/^\(?installation\.state in \[/.test(filter)) {
       const matches = (entry) => !wanted ||
         [entry.name, entry.slug, entry.summary, entry.publisher?.name].some((text) => String(text ?? "").toLowerCase().includes(wanted));
-      json(res, { ...EMPTY_PLUGIN_DIRECTORY, data: installed().filter(matches).map(installedDirectoryRecord) });
+      json(res, { ...EMPTY_PLUGIN_DIRECTORY, data: installed().filter(matches).map(pageServices.pluginModule.installedDirectoryRecord) });
       return true;
     }
     // 其余的查询里只接搜索和按 id 查，原样问公开目录；别的（首页各栏）页面自己会读公开目录，这里留空。
@@ -2915,7 +2788,7 @@ function pluginApi(req, res, url, p) {
         .filter((row) => !(filter.startsWith("!(installation.state in [") && INSTALLED_PLUGINS.has(row?.id)));
       json(res, {
         ...page,
-        data: rows.map((row) => (INSTALLED_PLUGINS.has(row?.id) ? installedDirectoryRecord(row) : {
+        data: rows.map((row) => (INSTALLED_PLUGINS.has(row?.id) ? pageServices.pluginModule.installedDirectoryRecord(row) : {
           ...row,
           installation: { state: "not_installed", actions: { install: true }, admin_policy: { type: "set", install_mode: "optional" } },
         })),
@@ -2926,8 +2799,8 @@ function pluginApi(req, res, url, p) {
     json(res, {
       preferences: installed().map((entry) => ({
         plugin_name: entry.manifest_name,
-        marketplace_id: DIRECTORY_MARKETPLACE.id,
-        marketplace_name: DIRECTORY_MARKETPLACE.name,
+        marketplace_id: pageServices.pluginModule.DIRECTORY_MARKETPLACE.id,
+        marketplace_name: pageServices.pluginModule.DIRECTORY_MARKETPLACE.name,
         enabled: true,
       })),
     });
@@ -2940,11 +2813,11 @@ function pluginApi(req, res, url, p) {
       let name = "";
       try { name = decodeURIComponent(byName[1]); } catch {}
       const marketplace = url.searchParams.get("marketplace_name");
-      const entry = marketplace && marketplace !== DIRECTORY_MARKETPLACE.name
+      const entry = marketplace && marketplace !== pageServices.pluginModule.DIRECTORY_MARKETPLACE.name
         ? null
         : installed().find((plugin) => plugin.manifest_name === name) ?? await directoryPluginByName(name);
       if (!entry) return notFound();
-      json(res, pluginRecord(entry, INSTALLED_PLUGINS.has(entry.id)));
+      json(res, pageServices.pluginModule.pluginRecord(entry, INSTALLED_PLUGINS.has(entry.id)));
     });
   }
 
@@ -2961,8 +2834,8 @@ function pluginApi(req, res, url, p) {
       if (!entry) return notFound();
       if (enabled) INSTALLED_PLUGINS.set(id, entry);
       else INSTALLED_PLUGINS.delete(id);
-      stateStore.flush();
-      json(res, pluginRecord(entry, enabled));
+      pageServices.stateStore.flush();
+      json(res, pageServices.pluginModule.pluginRecord(entry, enabled));
     }));
     return true;
   }
@@ -2976,19 +2849,19 @@ function pluginApi(req, res, url, p) {
     const entry = INSTALLED_PLUGINS.get(id) ?? await directoryPluginById(id);
     if (!entry) return notFound();
     if (action === "scan-status") return json(res, { content_scan: null });
-    if (action !== "download") return json(res, pluginRecord(entry, INSTALLED_PLUGINS.has(id)));
-    const { owner, repo, commit, dir } = pluginRepository(entry);
+    if (action !== "download") return json(res, pageServices.pluginModule.pluginRecord(entry, INSTALLED_PLUGINS.has(id)));
+    const { owner, repo, commit, dir } = pageServices.pluginModule.pluginRepository(entry);
     const source = await fetchUpstream(`https://codeload.github.com/${owner}/${repo}/zip/${commit}`, MAX_PLUGIN_ZIP_BYTES);
     if (source.status !== 200) throw new Error(`plugin source answered ${source.status}`);
     // 桌面端解压时会去掉唯一的最外层目录，整个仓库就是插件时原样给。
-    const zip = dir ? zipSubtree(source.body, dir) : source.body;
+    const zip = dir ? pageServices.pluginModule.zipSubtree(source.body, dir) : source.body;
     res.writeHead(200, { "content-type": "application/zip", "content-length": zip.length, "cache-control": "no-store" });
     res.end(zip);
   });
 }
 
 // ── 请求处理 ─────────────────────────────────────────────────
-const demoHtml = MODE === "demo" ? fs.readFileSync(path.join(here, "demo", "index.html")) : null;
+const demoHtml = !gatewayOnly && MODE === "demo" ? fs.readFileSync(path.join(here, "demo", "index.html")) : null;
 
 // Artifacts MCP 鉴权闸：挡住内容子域与外部浏览器 Origin，主站同源与本机 CLI 放行。
 function serveArtifactsMcp(req, res, url, hostName) {
@@ -2999,7 +2872,7 @@ function serveArtifactsMcp(req, res, url, hostName) {
   if (origin && !/^https:\/\/(?:www\.)?claude\.(?:ai|com)\/?$/i.test(origin)) {
     return json(res, { error: "origin_not_allowed" }, 403);
   }
-  return artifactService.handleMcp(req, res);
+  return pageServices.artifactService.handleMcp(req, res);
 }
 
 function handle(req, res, hostHeader) {
@@ -3017,18 +2890,18 @@ function handle(req, res, hostHeader) {
   }
   // 作品内容子域：<uuid>.claudeusercontent.com 的 _f/<ver>/*、_runtime/* 与 sandbox raw 预览。
   if (/(^|\.)claudeusercontent\.com$/i.test(hostName)) {
-    return artifactService.handleFrameHost(req, res, url, hostName);
+    return pageServices.artifactService.handleFrameHost(req, res, url, hostName);
   }
   // 本地 Artifact 元数据接口；raw 预览只在内容子域提供，主站返回 404。
   if (isMainClaudeHost && url.pathname.startsWith("/__claude_local/artifacts")) {
-    if (artifactService.handleLocalApi(req.method, url, req, res)) return;
+    if (pageServices.artifactService.handleLocalApi(req.method, url, req, res)) return;
     if (/^\/__claude_local\/artifacts\/[^/]+\/raw$/.test(url.pathname)) {
       return json(res, { error: "not_found" }, 404);
     }
   }
   // 回落到 app.asar resources/frame/shell/ 时的静态资源。
   if (isMainClaudeHost && ["GET", "HEAD"].includes(req.method) && url.pathname.startsWith("/_shell/")) {
-    if (artifactService.serveShellAsset(res, url.pathname)) return;
+    if (pageServices.artifactService.serveShellAsset(res, url.pathname)) return;
   }
   // 查看器外壳：iframe / product=viewer 的 /code/artifact/<uuid>，以及短链 /artifact/<short>。
   if (
@@ -3039,7 +2912,7 @@ function handle(req, res, hostHeader) {
       req.headers["sec-fetch-dest"] === "iframe" ||
       url.pathname.startsWith("/artifact/"))
   ) {
-    return artifactService.serveViewerShell(req, res, url);
+    return pageServices.artifactService.serveViewerShell(req, res, url);
   }
   if (MODE === "mock" && req.method === "GET" &&
       (isMainClaudeHost || hostName === "api.anthropic.com") &&
@@ -3047,11 +2920,11 @@ function handle(req, res, hostHeader) {
     return mockApi(req, res, url);
   }
   if (runtime.managed && isMainClaudeHost && url.pathname.startsWith("/__codex_plus/")) {
-    if (pageApi && url.pathname.startsWith(PAGE_API_PREFIX)) return pageApi.handle(req, res, url.pathname);
+    if (pageServices.pageApi && url.pathname.startsWith(pageServices.pageApiModule.PAGE_API_PREFIX)) return pageServices.pageApi.handle(req, res, url.pathname);
     // 运行时脚本里带着调用令牌：只给页面自己的同源请求，别的站点用 <script> 引不走。
-    const planScript = pagePlan && ["GET", "HEAD"].includes(req.method) && req.headers["sec-fetch-site"] === "same-origin" &&
-      (url.pathname === PAGE_RUNTIME_PATH || url.pathname.startsWith(PAGE_PACKAGE_PREFIX))
-      ? pagePlan.script(url.pathname, PAGE_TOKEN)
+    const planScript = pageServices.pagePlan && ["GET", "HEAD"].includes(req.method) && req.headers["sec-fetch-site"] === "same-origin" &&
+      (url.pathname === pageServices.extensionModule.PAGE_RUNTIME_PATH || url.pathname.startsWith(pageServices.extensionModule.PAGE_PACKAGE_PREFIX))
+      ? pageServices.pagePlan.script(url.pathname, pageServices.PAGE_TOKEN)
       : null;
     if (planScript !== null) {
       const body = Buffer.from(planScript);
@@ -3063,8 +2936,8 @@ function handle(req, res, hostHeader) {
       });
       return res.end(req.method === "HEAD" ? undefined : body);
     }
-    const asset = extensions && ["GET", "HEAD"].includes(req.method) && url.pathname.startsWith(EXTENSION_PREFIX)
-      ? extensions.read(url.pathname.slice(EXTENSION_PREFIX.length))
+    const asset = pageServices.extensions && ["GET", "HEAD"].includes(req.method) && url.pathname.startsWith(pageServices.extensionModule.EXTENSION_PREFIX)
+      ? pageServices.extensions.read(url.pathname.slice(pageServices.extensionModule.EXTENSION_PREFIX.length))
       : null;
     if (asset) {
       res.writeHead(200, {
@@ -3077,7 +2950,7 @@ function handle(req, res, hostHeader) {
     }
     if (
       url.pathname !== LOCALIZATION_SHIM_PATH ||
-      !localizationShim ||
+      !pageServices.localizationShim ||
       !["GET", "HEAD"].includes(req.method)
     ) {
       res.writeHead(404, { "cache-control": "no-store", "x-content-type-options": "nosniff" });
@@ -3085,12 +2958,12 @@ function handle(req, res, hostHeader) {
     }
     const headers = {
       "content-type": "text/javascript; charset=utf-8",
-      "content-length": localizationShim.length,
+      "content-length": pageServices.localizationShim.length,
       "cache-control": "no-store",
       "x-content-type-options": "nosniff",
     };
     res.writeHead(200, headers);
-    return res.end(req.method === "HEAD" ? undefined : localizationShim);
+    return res.end(req.method === "HEAD" ? undefined : pageServices.localizationShim);
   }
 
   const cdnI18nPrefix = "/claude-ai/v2/i18n/";
@@ -3120,11 +2993,11 @@ function handle(req, res, hostHeader) {
   const officialResourcePath = (() => {
     // 外壳用本机版本时，它引用的静态资源也从本机资源包出（见 useOfficialShell）。
     if (!["GET", "HEAD"].includes(req.method)) return null;
-    if (!useOfficialShell) {
+    if (!pageServices.useOfficialShell) {
       // 模板模式下 frame-shell.html 来自本机 ion-dist，它引用的 /assets/v1/* 也必须同源从本机出。
-      if (!FRAME_ASSETS_AVAILABLE || !isMainClaudeHost) return null;
+      if (!pageServices.FRAME_ASSETS_AVAILABLE || !isMainClaudeHost) return null;
       if (!/^\/assets\/v1\/[^\s]+\.(?:m?js|css|woff2?|ttf|otf|png|jpe?g|webp|gif|svg|ico|wasm|json)$/.test(url.pathname)) return null;
-      return officialAssets.read(url.pathname) ? url.pathname : null;
+      return pageServices.officialAssets.read(url.pathname) ? url.pathname : null;
     }
     const mapI18nPath = (pathname) => {
       const match = pathname.match(/^\/i18n\/(?:(s|dynamic)\/)?([a-zA-Z-]+)\.json$/);
@@ -3157,7 +3030,7 @@ function handle(req, res, hostHeader) {
     return null;
   })();
   if (officialResourcePath) {
-    const resource = officialAssets.read(officialResourcePath);
+    const resource = pageServices.officialAssets.read(officialResourcePath);
     if (!resource) {
       if (hostName !== "assets-proxy.anthropic.com") {
         res.writeHead(404, { "cache-control": "no-store" });
@@ -3182,14 +3055,14 @@ function handle(req, res, hostHeader) {
 
   // 受管 profile 直接使用安装包内同一版本的官方SPA和静态资源，不依赖旧HTML录制缓存（见 useOfficialShell）。
   if (
-    useOfficialShell &&
+    pageServices.useOfficialShell &&
     MODE === "mock" &&
     isMainClaudeHost &&
     req.method === "GET" &&
     !path.extname(url.pathname) &&
     !/^\/(?:api|edge-api|v1|claudeai-rpc)(?:\/|$)/.test(url.pathname)
   ) {
-    const shell = addExtensions(officialShell);
+    const shell = addExtensions(pageServices.officialShell);
     res.writeHead(200, {
       "content-type": "text/html; charset=utf-8",
       "content-length": Buffer.byteLength(shell),
@@ -3204,7 +3077,7 @@ function handle(req, res, hostHeader) {
     url.hostname.toLowerCase() === "assets-proxy.anthropic.com" &&
     (
       url.pathname === "/claude-ai/v2/assets/v1/c342ae4ef-ROR3Yba4.js" ||
-      startupAssets.some((asset) => asset.pathname === url.pathname)
+      pageServices.dictationPatch.startupAssets.some((asset) => asset.pathname === url.pathname)
     ) &&
     !url.search
   ) {
@@ -3216,7 +3089,7 @@ function handle(req, res, hostHeader) {
       const body = fs.readFileSync(cachedPath);
       const patched = url.pathname === "/claude-ai/v2/assets/v1/c342ae4ef-ROR3Yba4.js"
         ? body.includes(Buffer.from("D=125e3")) && !body.includes(Buffer.from("D=2e3"))
-        : isPatchedStartupAsset(url.pathname, body);
+        : pageServices.dictationPatch.isPatchedStartupAsset(url.pathname, body);
       if (
         meta.status === 200 &&
         meta.url === cacheKey &&
@@ -3342,7 +3215,7 @@ function handle(req, res, hostHeader) {
       if (/^\/api\/claude_cli\//.test(url.pathname)) {
         return json(res, { settings: {}, config: {}, enabled: true, data: [], items: [], sessions: [], environments: [] });
       }
-      if (artifactService.handleFrameApi(req.method, url, req, res)) return;
+      if (pageServices.artifactService.handleFrameApi(req.method, url, req, res)) return;
       if (/^\/api\/eval(?:-authed)?\//.test(url.pathname) || url.pathname === "/api/directory/server-urls" ||
           /^\/api\/frame\//.test(url.pathname) || (req.method === "GET" && url.pathname === "/api/artifacts/mcp")) {
         return readBody(req, () => {
@@ -3406,8 +3279,8 @@ function handle(req, res, hostHeader) {
       if (req.method === "POST" && url.pathname === "/v1/messages") {
         return readBody(req, (raw) => forwardGateway(req, res, url.pathname + url.search, raw));
       }
-      if (projectApi.handleChannels(req, res, url, url.pathname.replace(/\/+$/, ""))) return;
-      if (remoteBridge.handleBridgeApi(req, res, url, "https://api.anthropic.com")) return;
+      if (pageServices.projectApi.handleChannels(req, res, url, url.pathname.replace(/\/+$/, ""))) return;
+      if (pageServices.remoteBridge.handleBridgeApi(req, res, url, "https://api.anthropic.com")) return;
       if (req.method === "GET" && url.pathname === "/v1/code/github/org-connection/installations-status") {
         return json(res, { installations: [], org_connection: null, connected: false, viewer: null });
       }
@@ -3506,7 +3379,7 @@ function handle(req, res, hostHeader) {
     const raw = [];
     req.on("data", (c) => raw.push(c));
     req.on("end", () => {
-      conversationService
+      pageServices.conversationService
         .handle(method, req, res, Buffer.concat(raw))
         .catch((e) => {
           log(`RPC ${method} error${runtime.managed ? "" : `: ${e.message}`}`);
@@ -3563,8 +3436,177 @@ function handle(req, res, hostHeader) {
   res.end("not found (demo mode)\n");
 }
 
+// 网关只需要推理处理器。页面的模块、证书、存储和服务在完整模式一次初始化。
+async function loadPageServices() {
+  const [
+    pageState, connectorModule, conversations, dictationPatch, assetModule, artifactModule,
+    remoteBridgeModule, extensionModule, extensionHost, pageApiModule, pluginModule, projectModule,
+    skillModule,
+  ] = await Promise.all([
+    import("./page-state.mjs"),
+    import("./connectors.mjs"),
+    import("./conversation-service.mjs"),
+    import("./scripts/patch-dictation-start.mjs"),
+    import("./official-assets.mjs"),
+    import("./artifacts.mjs"),
+    import("./remote-bridge.mjs"),
+    import("./extensions.mjs"),
+    import("./ext-backend.mjs"),
+    import("./page-api.mjs"),
+    import("./plugins.mjs"),
+    import("./projects.mjs"),
+    import("./skills.mjs"),
+  ]);
+
+  const officialAssets = runtime.managed
+    ? assetModule.createOfficialAssets(process.env.CLAUDE_LOCAL_DESKTOP_RESOURCES)
+    : null;
+
+  const frameAssets = assetModule.createFrameAssets(process.env.CLAUDE_LOCAL_DESKTOP_RESOURCES);
+
+  const localizationShim = runtime.managed && !runtime.recordedDir && runtime.localization
+    ? fs.readFileSync(path.join(here, "page-shim.js"))
+    : null;
+
+  const officialShell = officialAssets
+    ? addLocalizationShim(officialAssets.indexHtml, officialAssets.i18nLocales, localizationShim)
+    : null;
+
+  // 页面扩展（见 extensions.mjs）：启用中的扩展的 js / css 以同源地址插进页面外壳，每次请求现读。
+  const extensions = runtime.managed && runtime.extensionDirs.length && runtime.extensionsState
+    ? extensionModule.createExtensions({ dirs: runtime.extensionDirs.map((dir) => path.resolve(dir)), stateFile: runtime.extensionsState })
+    : null;
+
+  // Codex++ 拓展包（codexpp.json）：页面运行时和每个包各是一个同源脚本，内容来自宿主程序写的注入计划（见 extensions.mjs）。
+  // 页面经 /__codex_plus/api/v1/ 调后台（见 page-api.mjs）；令牌每次启动现生成，随运行时脚本下发。
+  const pagePlan = runtime.managed && runtime.pagePlan
+    ? extensionModule.createPagePlan({ planFile: path.resolve(runtime.pagePlan), isPrivate: isPrivateFile })
+    : null;
+
+  const PAGE_TOKEN = crypto.randomBytes(32).toString("hex");
+
+  const backendHost = pagePlan
+    ? extensionHost.createBackendHost({ runner: extensionHost.defaultRunnerPath(path.dirname(fileURLToPath(import.meta.url))), log: (...a) => log(...a) })
+    : null;
+
+  const pageApi = pagePlan
+    ? pageApiModule.createPageApi({
+      plan: pagePlan,
+      backends: backendHost,
+      token: PAGE_TOKEN,
+      origins: new Set(["https://claude.ai", "https://claude.com"]),
+      statusFile: runtime.pageStatus ? path.resolve(runtime.pageStatus) : "",
+      hostReceipt: runtime.extHostReceipt ? path.resolve(runtime.extHostReceipt) : "",
+      isPrivate: isPrivateFile,
+      log: (...a) => log(...a),
+    })
+    : null;
+
+  // 页面外壳用本机 Claude 自带的版本（ion-dist）：资源都在本地，不用每逢线上换版本就补拉上千个文件，
+  // 首次启动也不依赖能连上 claude.ai。只在没有模板数据时这样用：本机这份是 Claude 第三方模式的界面，
+  // 配上按 claude.ai 录制的模板数据对不上；要用它请选「本机版」界面（第三方模式启动）。
+  const useOfficialShell = Boolean(officialShell) && dataManaged;
+
+  if (runtime.managed && !officialAssets) throw new Error("Managed Claude requires the original Claude Desktop resources path");
+
+  const ctx = tls.createSecureContext({
+    key: fs.readFileSync(path.join(CA_DIR, "server.key")),
+    cert: fs.readFileSync(path.join(CA_DIR, "server.crt")),
+  });
+
+  const stateStore = pageState.createStateStore(STATE_FILE, CONV_STATE, NOTIFICATION_SETTINGS, (warning) => {
+    persistenceWarning = warning;
+    console.error(warning);
+  }, INSTALLED_PLUGINS, CONNECTORS, PROJECTS);
+
+  const projectApi = projectModule.createProjectApi({
+    projects: PROJECTS,
+    // 项目知识的正文和上传的文件放在状态文件旁边，不进状态文件。
+    blobs: projectModule.createBlobStore(STATE_FILE ? path.join(path.dirname(STATE_FILE), "project-files") : null),
+    account: ACCOUNT,
+    changed: () => stateStore.flush(),
+    conversations: () => [...CONV_STATE.values()],
+    conversationRecord: (conv) => convToRest(conv),
+    removeConversation: (uuid) => CONV_STATE.delete(uuid),
+    json,
+    readBody,
+    decodeJsonBody,
+  });
+
+  const FRAME_ASSETS_AVAILABLE = Boolean(officialAssets?.read?.("/frame-shell.html"));
+
+  const artifactService = artifactModule.createArtifactService({
+    artifactRoot: ARTIFACT_ROOT,
+    frameRoot: FRAME_ROOT,
+    origin: "https://claude.ai",
+    officialAssets,
+    frameAssets,
+    localAccount: ACCOUNT,
+    log,
+  });
+
+  const SKILLS_ROOT = process.env.CLAUDE_LOCAL_SKILLS_ROOT || (
+    STATE_FILE ? path.join(path.dirname(STATE_FILE), "skills") : path.join(here, "skills")
+  );
+  const skillService = skillModule.createSkillService({ stateDir: SKILLS_ROOT, log });
+
+  const remoteStateFile = process.env.CLAUDE_LOCAL_STATE_FILE
+    ? path.join(path.dirname(process.env.CLAUDE_LOCAL_STATE_FILE), "remote-bridge-state.json")
+    : null;
+  const remoteBridge = remoteBridgeModule.createRemoteBridge({
+    apiBaseUrl: "https://api.anthropic.com",
+    ...(remoteStateFile ? { stateFile: remoteStateFile } : {}),
+    getModels: () => ({
+      defaultModel: runtime.model,
+      models: runtime.models.map((id) => ({
+        id,
+        name: runtime.modelNames?.[id]?.name || id,
+      })),
+    }),
+    ...(process.env.CLAUDE_LOCAL_REMOTE_TOKEN ? { accessToken: process.env.CLAUDE_LOCAL_REMOTE_TOKEN } : {}),
+    ...(process.env.CLAUDE_LOCAL_REMOTE_POLL_MS ? { pollTimeoutMs: Number(process.env.CLAUDE_LOCAL_REMOTE_POLL_MS) } : {}),
+    log,
+  });
+  if (REMOTE_CONTROL_ENABLED) {
+    const remotePort = Number(process.env.CLAUDE_LOCAL_REMOTE_PORT ?? 0);
+    const remoteHost = process.env.CLAUDE_LOCAL_REMOTE_HOST || "127.0.0.1";
+    remoteBridge.startMobileServer({
+      port: Number.isFinite(remotePort) && remotePort >= 0 ? remotePort : 0,
+      host: remoteHost,
+    }).catch((error) => console.error(`remote-bridge mobile server failed: ${error.message}`));
+  }
+
+  // claudeai-rpc 服务：StreamTimeline / PerformAction / 其余 ConversationService 方法
+  const conversationService = conversations.createConversationService({
+    ensureConv,
+    listConvs: () => [...CONV_STATE.values()],
+    log,
+    onChange: (flush) => flush ? stateStore.flush() : stateStore.changed(),
+    request: (target, options, callback) => gatewayRequest(target, options, callback),
+    projectContext: (conv) => projectApi.context(conv.project_uuid),
+    hasProject: (uuid) => projectApi.has(uuid),
+    artifacts: artifactService,
+  });
+
+  const connectorService = connectorModule.createConnectorService({
+    connectors: CONNECTORS,
+    send: upstreamCall,
+    changed: () => stateStore.flush(),
+    redirectUri: () => `http://127.0.0.1:${listeningPort}${CONNECTOR_SIGN_IN_PATH}`,
+  });
+  return {
+    connectorModule, dictationPatch, assetModule, remoteBridgeModule, extensionModule, pageApiModule,
+    pluginModule, projectModule, officialAssets, frameAssets, localizationShim,
+    officialShell, extensions, pagePlan, PAGE_TOKEN, backendHost, pageApi,
+    useOfficialShell, ctx, stateStore, projectApi, FRAME_ASSETS_AVAILABLE,
+    artifactService, skillService, remoteBridge, conversationService, connectorService,
+  };
+}
+
+const pageServices = gatewayOnly ? {} : await loadPageServices();
+
 // 内层 HTTP server：处理解密后的请求
-const inner = http.createServer((req, res) => handle(req, res, req.headers.host));
+const inner = gatewayOnly ? null : http.createServer((req, res) => handle(req, res, req.headers.host));
 
 let activeDictationWsConnections = 0;
 
@@ -3780,14 +3822,15 @@ function handleDictationUpgrade(req, clientSocket, head) {
   request.end();
 }
 
-inner.on("upgrade", handleDictationUpgrade);
+inner?.on("upgrade", handleDictationUpgrade);
 
 // 外层 HTTP server：CONNECT 做 TLS 终止；普通 HTTP（桌面 CLI 的 ANTHROPIC_BASE_URL 流量）
 // 剥掉桌面端多发、上游网关不认的字段后转给本地 magpie。
 const outer = http.createServer((req, res) => {
-  const u = new URL(req.url, `http://${req.headers.host || "127.0.0.1"}`);
+  const u = localRequestUrl(req.url, req.headers.host);
+  if (!u) return json(res, { error: "Invalid request URL" }, 400);
   // 连接器登录的回调是浏览器直接打开的，带不了本地凭据：凭的是登录开始时发出去的随机 state。
-  if (req.method === "GET" && u.pathname === CONNECTOR_SIGN_IN_PATH) return connectorSignInCallback(res, u);
+  if (!gatewayOnly && req.method === "GET" && u.pathname === CONNECTOR_SIGN_IN_PATH) return connectorSignInCallback(res, u);
   if (runtime.managed && req.headers.origin !== undefined) return json(res, { error: "Browser origins are not allowed" }, 403);
   if (req.method === "GET" && u.pathname === "/__codex_claude_local/health") return json(res, health());
   if (runtime.managed) {
@@ -3795,7 +3838,7 @@ const outer = http.createServer((req, res) => {
       ? req.headers.authorization.slice(7) : "";
     const supplied = typeof req.headers["x-api-key"] === "string" ? req.headers["x-api-key"] : bearer;
     const actual = Buffer.from(supplied);
-    const expected = Buffer.from(runtime.key);
+    const expected = Buffer.from(runtime.clientToken);
     if (actual.length !== expected.length || !crypto.timingSafeEqual(actual, expected)) {
       return json(res, { error: "Local gateway authorization required" }, 403);
     }
@@ -3806,21 +3849,25 @@ const outer = http.createServer((req, res) => {
   if (req.method === "POST" && u.pathname === "/v1/messages") {
     return readBody(req, fwd);
   }
+  if (req.method === "POST" && u.pathname === "/v1/messages/count_tokens") {
+    return readBody(req, (raw) => json(res, { input_tokens: Math.max(1, Math.ceil(raw.length / 4)), context_management: null }));
+  }
+  if (gatewayOnly) return json(res, { error: "Not found" }, 404);
   // Artifacts & Code Projects：CLI/Code 直连本机端口时也可使用（外层已过 Bearer 鉴权）。
   if (req.method === "POST" && u.pathname === "/api/artifacts/mcp") {
     return serveArtifactsMcp(req, res, u, (u.hostname || "127.0.0.1").toLowerCase());
   }
   if ((req.method === "GET" || req.method === "HEAD") && u.pathname.startsWith("/__claude_local/artifacts")) {
-    if (artifactService.handleLocalApi(req.method, u, req, res)) return;
+    if (pageServices.artifactService.handleLocalApi(req.method, u, req, res)) return;
     if (/^\/__claude_local\/artifacts\/[^/]+\/raw$/.test(u.pathname)) return json(res, { error: "not_found" }, 404);
   }
-  if (artifactService.handleFrameApi(req.method, u, req, res)) return;
-  if (projectApi.handleChannels(req, res, u, u.pathname.replace(/\/+$/, ""))) return;
+  if (pageServices.artifactService.handleFrameApi(req.method, u, req, res)) return;
+  if (pageServices.projectApi.handleChannels(req, res, u, u.pathname.replace(/\/+$/, ""))) return;
   if (req.method === "GET" && u.pathname === "/__codex_claude_local/remote") {
-    const info = remoteBridge.pairingInfo();
+    const info = pageServices.remoteBridge.pairingInfo();
     return json(res, info ? { enabled: true, ...info } : { enabled: false });
   }
-  if (remoteBridge.handleBridgeApi(req, res, u, `http://127.0.0.1:${listeningPort}`)) return;
+  if (pageServices.remoteBridge.handleBridgeApi(req, res, u, `http://127.0.0.1:${listeningPort}`)) return;
   // 会话 apiHost=127.0.0.1:8899 时，托管设置/policy 也会打到这里：本地 mock，别转 magpie
   if (/^\/api\/claude_cli\/bootstrap/.test(u.pathname)) {
     return json(res, { client_data: {}, settings: {}, config: {}, enabled: true, environments: [], sessions: [], plugins: [], items: [], data: [] });
@@ -3838,9 +3885,6 @@ const outer = http.createServer((req, res) => {
     const body = JSON.stringify({ uuid: ORG.uuid, settings: {}, content: { entries: {} }, checksum: "local-1" });
     res.writeHead(200, { "content-type": "application/json; charset=utf-8", "content-length": Buffer.byteLength(body), etag: '"local-1"', "cache-control": "no-store" });
     return res.end(body);
-  }
-  if (req.method === "POST" && u.pathname === "/v1/messages/count_tokens") {
-    return readBody(req, (raw) => json(res, { input_tokens: Math.max(1, Math.ceil(raw.length / 4)), context_management: null }));
   }
   // 其余 HTTP 请求（GET/POST 等）原样转发 magpie
   return readBody(req, fwd);
@@ -3923,7 +3967,7 @@ function passThrough(clientSocket, host, port, head) {
   attach(net.connect(Number(port), host, () => established()));
 }
 
-outer.on("connect", (req, clientSocket, head) => {
+if (!gatewayOnly) outer.on("connect", (req, clientSocket, head) => {
   noteClient();
   clientSocket.on("error", () => {});
   const [host, port = "443"] = req.url.split(":");
@@ -3935,7 +3979,7 @@ outer.on("connect", (req, clientSocket, head) => {
   clientSocket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
   const tlsSocket = new tls.TLSSocket(clientSocket, {
     isServer: true,
-    secureContext: ctx,
+    secureContext: pageServices.ctx,
     requestCert: false,
   });
   tlsSocket.on("error", () => {});
@@ -3959,11 +4003,11 @@ function shutdown() {
   if (stopping) return;
   stopping = true;
   clearTimeout(readyWriteTimer);
-  stateStore.flush();
-  backendHost?.stopAll();
-  frameAssets?.close();
-  officialAssets?.close();
-  remoteBridge.close();
+  pageServices.stateStore?.flush();
+  pageServices.backendHost?.stopAll();
+  pageServices.frameAssets?.close();
+  pageServices.officialAssets?.close();
+  pageServices.remoteBridge?.close();
   outer.close(() => process.exit(0));
   for (const socket of clientSockets) socket.destroy();
   setTimeout(() => process.exit(0), 1000).unref();
