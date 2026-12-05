@@ -15,9 +15,11 @@ import { fileURLToPath } from "node:url";
 import { after, before, test } from "node:test";
 import { decode, get, asMsg, asStr, ld, vi } from "./rpc.mjs";
 import { createOfficialAssets, loadCoworkSystemPrompt } from "./official-assets.mjs";
-import { createGatewayStreamParser, createStateStore, dropUnroutedModels, gatewayBetaHeader, gatewayBody, gatewayHttpError, isLocalNetworkHost, isPrivateFile, gatewayModel, gatewayTarget, localSessionKey, mergePoolModels, modelLabel, modelSelectors, modelWindow, opencodeSessionHeaders, planProfile, requestSessionId, runtimeConfig } from "./runtime.mjs";
+import { createStateStore } from "./page-state.mjs";
+import { createGatewayStreamParser, dropUnroutedModels, gatewayBetaHeader, gatewayBody, gatewayHttpError, isLocalNetworkHost, isPrivateFile, gatewayModel, gatewayTarget, localSessionKey, mergePoolModels, modelLabel, modelSelectors, modelWindow, opencodeSessionHeaders, planProfile, requestSessionId, runtimeConfig } from "./runtime.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
+const caDir = process.env.CLAUDE_LOCAL_TEST_CA ?? path.join(here, "ca");
 const modelIds = ["alpha/claude-opus-4-6", "beta/gpt-6", "gamma/grok-4", "alpha/shared", "beta/shared"];
 const modelWindows = {
   [modelIds[0]]: 1_000_000, [modelIds[1]]: 1_100_000, [modelIds[2]]: 256_000,
@@ -72,7 +74,7 @@ async function request(instance, pathname, { host, body, type = "application/jso
     connect.end();
     const [response, socket] = await once(connect, "connect");
     assert.equal(response.statusCode, 200);
-    const secure = tls.connect({ socket, servername: host, ca: fs.readFileSync(path.join(here, "ca/ca.pem")) });
+    const secure = tls.connect({ socket, servername: host, ca: fs.readFileSync(path.join(caDir, "ca.pem")) });
     await once(secure, "secureConnect");
     agent = new https.Agent({ keepAlive: false });
     agent.createConnection = () => secure;
@@ -106,7 +108,7 @@ async function request(instance, pathname, { host, body, type = "application/jso
 async function start(extra = {}, runtimeDir = path.join(root, "runtime")) {
   const ready = path.join(root, "ready.json");
   const instanceId = `managed-test-${Date.now()}`;
-  const child = spawn(process.execPath, [path.join(runtimeDir, "proxy.mjs"), "--port", "0", "--mode", "mock", "--log", "0", "--ca", path.join(here, "ca")], {
+  const child = spawn(process.execPath, [path.join(runtimeDir, "proxy.mjs"), "--port", "0", "--mode", "mock", "--log", "0", "--ca", caDir], {
     env: {
       ...process.env,
       CLAUDE_LOCAL_MANAGED: "1",
@@ -182,14 +184,19 @@ before(async () => {
     "images/icon.png": Buffer.from([0x89, 0x50, 0x4e, 0x47]),
     "audio/tone.mp3": Buffer.from([0x49, 0x44, 0x33]),
   });
-  fs.mkdirSync(path.join(root, "runtime", "scripts"), { recursive: true });
-  for (const file of ["proxy.mjs", "conversation-service.mjs", "rpc.mjs", "runtime.mjs", "gateway.mjs", "responses.mjs", "official-assets.mjs", "extensions.mjs", "page-api.mjs", "ext-backend.mjs", "ext-backend-runner.mjs", "plugins.mjs", "connectors.mjs", "projects.mjs", "skills.mjs", "artifacts.mjs", "remote-bridge.mjs", "remote-ui.html", "scripts/patch-dictation-start.mjs"]) {
-    fs.copyFileSync(path.join(here, file), path.join(root, "runtime", file));
+  const installed = process.env.CLAUDE_LOCAL_TEST_INSTALLED_RUNTIME;
+  if (installed) {
+    fs.cpSync(installed, path.join(root, "runtime"), { recursive: true });
+  } else {
+    const backend = fs.readFileSync(path.join(here, "../src/backend.rs"), "utf8");
+    const manifests = [...backend.matchAll(/^.*const \w*ASSETS: [^\n]*= &\[([\s\S]*?)^\];/gm)];
+    assert.ok(manifests.length, "missing Rust runtime asset manifest");
+    for (const [, name, source] of manifests.map(m => m[1]).join("\n").matchAll(/\(\s*"([^"]+)"\s*,\s*include_bytes!\(\s*"([^"]+)"\s*\)\s*,?\s*\)/g)) {
+      const dest = path.join(root, "runtime", name);
+      fs.mkdirSync(path.dirname(dest), { recursive: true });
+      fs.copyFileSync(path.resolve(here, "../src", source), dest);
+    }
   }
-  fs.copyFileSync(
-    path.join(here, "../assets/localization/page-shim.js"),
-    path.join(root, "runtime", "page-shim.js"),
-  );
   fs.mkdirSync(path.join(root, "runtime", "mock", "api"), { recursive: true });
   fs.writeFileSync(path.join(root, "runtime", "mock", "bootstrap.json"), JSON.stringify({ privateFixture: "must-not-leak" }));
   fs.writeFileSync(path.join(root, "runtime", "mock", "api", "account_profile.json"), JSON.stringify({ privateFixture: "must-not-leak" }));
@@ -257,6 +264,17 @@ test("managed readiness reports an assigned port and health polling is not clien
   await request(service, "/api/bootstrap", { host: "claude.ai" });
   const active = await request(service, "/__codex_claude_local/health");
   assert.equal(typeof active.json.lastClientAt, "string");
+});
+
+test("the legacy managed proxy still serves 3p bootstrap and policy routes", async () => {
+  const health = await request(service, "/__codex_claude_local/health");
+  assert.equal(health.json.gatewayOnly, false);
+  const bootstrap = await request(service, "/api/claude_cli/bootstrap");
+  assert.equal(bootstrap.status, 200);
+  assert.equal(bootstrap.json.enabled, true);
+  const policy = await request(service, "/api/claude_code/policy_limits");
+  assert.equal(policy.status, 200);
+  assert.deepEqual(policy.json.restrictions, {});
 });
 
 test("fresh managed profile serves the installed official shell and bounded ASAR resources", async () => {
@@ -461,8 +479,8 @@ test("installed template with its own shell never serves an online or cached she
 test("upstream fetches share a bounded, reused connection pool through the upstream proxy", async () => {
   // 首次启动要补拉上千个资源：之前每个请求单独 CONNECT 一条隧道，代理软件里刷出上千条 node 连接。
   const tlsServer = https.createServer({
-    key: fs.readFileSync(path.join(here, "ca/server.key")),
-    cert: fs.readFileSync(path.join(here, "ca/server.crt")),
+    key: fs.readFileSync(path.join(caDir, "server.key")),
+    cert: fs.readFileSync(path.join(caDir, "server.crt")),
   }, async (req, res) => {
     await delay(20);
     res.writeHead(200, { "content-type": "text/javascript", "cache-control": "no-store" });
@@ -489,7 +507,7 @@ test("upstream fetches share a bounded, reused connection pool through the upstr
   const instance = await start({
     CLAUDE_LOCAL_CACHE_DIR: path.join(root, "pool-cache"),
     CLAUDE_LOCAL_UPSTREAM_PROXY: `http://127.0.0.1:${upstreamProxy.address().port}`,
-    NODE_EXTRA_CA_CERTS: path.join(here, "ca/ca.pem"),
+    NODE_EXTRA_CA_CERTS: path.join(caDir, "ca.pem"),
   });
   try {
     // 本机资源包里没有的 CDN 资源会转发上游。
@@ -1032,8 +1050,8 @@ test("Code OAuth beta header is stripped for API keys and local sessionKey encod
 test("remote HTTPS gateway requests route through the configured upstream proxy", async () => {
   const gatewayCalls = [];
   const tlsGateway = https.createServer({
-    key: fs.readFileSync(path.join(here, "ca/server.key")),
-    cert: fs.readFileSync(path.join(here, "ca/server.crt")),
+    key: fs.readFileSync(path.join(caDir, "server.key")),
+    cert: fs.readFileSync(path.join(caDir, "server.crt")),
   }, (req, res) => {
     const chunks = [];
     req.on("data", (chunk) => chunks.push(chunk));
@@ -1075,7 +1093,7 @@ test("remote HTTPS gateway requests route through the configured upstream proxy"
   const instance = await start({
     CLAUDE_LOCAL_GATEWAY_URL: "https://gateway.anthropic.com",
     CLAUDE_LOCAL_UPSTREAM_PROXY: `http://127.0.0.1:${upstreamProxy.address().port}`,
-    NODE_EXTRA_CA_CERTS: path.join(here, "ca/ca.pem"),
+    NODE_EXTRA_CA_CERTS: path.join(caDir, "ca.pem"),
   });
   try {
     // 1. CLI / Desktop forwardGateway (/v1/messages)
