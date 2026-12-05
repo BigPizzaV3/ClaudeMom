@@ -185,11 +185,17 @@ pub fn is_claude_msix_path(path: &Path) -> bool {
             || (tail.len() == 2 && tail[1].eq_ignore_ascii_case("claude-desktop.exe")))
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 pub fn source_app(_deadline: Instant) -> Result<PathBuf> {
     Ok(PathBuf::from("Claude.exe"))
 }
 
+#[cfg(target_os = "linux")]
+pub fn source_app(_deadline: Instant) -> Result<PathBuf> {
+    Ok(crate::platform::linux::discover()?.install_dir)
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 fn home_dir() -> PathBuf {
     crate::user_dirs::BaseDirs::new()
         .map(|dirs| dirs.home_dir().to_path_buf())
@@ -215,7 +221,12 @@ pub fn app_version(app: &Path, _key: &str, deadline: Instant) -> Result<String> 
     Ok(if output.status.success() { String::from_utf8_lossy(&output.stdout).trim().to_string() } else { String::new() })
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(target_os = "linux")]
+pub fn app_version(app: &Path, _key: &str, _deadline: Instant) -> Result<String> {
+    crate::platform::linux::version(&app.join("resources/app.asar"))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 pub fn app_version(_app: &Path, _key: &str, _deadline: Instant) -> Result<String> { Ok(String::new()) }
 
 #[cfg(test)]
