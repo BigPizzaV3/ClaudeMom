@@ -2454,3 +2454,47 @@ test("Remote Control bridge enables opt-in mobile server, exposes pairing info, 
     await stop(remoteInst);
   }
 });
+
+test("managed desktop features unlock Quick Write, Watch Record, Simulator, ArtifactApps, BuiltinBrowser, and SideSessions", async () => {
+  const inst = await start({
+    CLAUDE_LOCAL_GATEWAY_MODEL: "provider/custom-model",
+    CLAUDE_LOCAL_COMPUTER_USE: "1",
+    CLAUDE_LOCAL_WATCH_RECORD: "1",
+    CLAUDE_LOCAL_QUICK_WRITE: "1",
+    CLAUDE_LOCAL_SIMULATOR: "1",
+    CLAUDE_LOCAL_ARTIFACT_APPS: "1",
+    CLAUDE_LOCAL_BUILTIN_BROWSER: "1",
+    CLAUDE_LOCAL_SIDE_SESSIONS: "1",
+  });
+  try {
+    const res = await request(inst, "/api/desktop/features", { host: "claude.ai" });
+    assert.equal(res.status, 200);
+    const f = res.json.features;
+    // Watch & Record + mic narration
+    assert.equal(f["1291166712"].value.enabled, true);
+    assert.equal(f["1291166712"].value.watchRecordEnabled, true);
+    assert.equal(f["1291166712"].value.watchRecordOutputMode, "trajectory");
+    assert.equal(f["2661075028"].value, true);
+    // Quick Write (sableOtter): model with "/" falls back to regex-valid model name + hushedHeron
+    assert.equal(f["982984741"].value.enabled, true);
+    assert.match(f["982984741"].value.model, /^[a-z0-9.-]{1,64}$/);
+    assert.equal(f["1366886390"].value, true);
+    // Simulator (iOS + Android + logs/clipboard/editor)
+    for (const id of ["3577536076", "1403324732", "3608536666", "2852146080", "1110694084", "3892734450", "596004596"]) {
+      assert.equal(f[id].value, true, `simulator flag ${id} should be on`);
+    }
+    // ArtifactApps tiers 1-3
+    for (const id of ["2701212339", "3983690295", "3574866070"]) {
+      assert.equal(f[id].value, true, `artifactApps flag ${id} should be on`);
+    }
+    // Built-in browser & Cowork browser
+    for (const id of ["17519066", "82412199", "519660009", "1310399734", "3990395613"]) {
+      assert.equal(f[id].value, true, `builtinBrowser flag ${id} should be on`);
+    }
+    // Side sessions
+    assert.equal(f["2371478310"].value, true);
+    assert.equal(f["134538538"].value, true);
+  } finally {
+    await stop(inst);
+  }
+});

@@ -1458,34 +1458,94 @@ function mockApi(req, res, url) {
   }
   // 原生桌面使用已求值的 GrowthBook 结果；用户开关和系统权限仍由客户端检查。
   if (method === "GET" && p === "/api/desktop/features") {
+    const gbBool = (enabled) => ({
+      value: enabled, on: enabled, off: !enabled, source: "force",
+      experiment: null, experimentResult: null,
+    });
+    const gbVal = (value, on = true) => ({
+      value, on, off: !on, source: "force",
+      experiment: null, experimentResult: null,
+    });
+    const watchRecordOn = runtime.computerUse && runtime.watchRecord;
     const features = {
-      "1291166712": {
-        value: { enabled: runtime.computerUse, appScopedEnabled: runtime.computerUse && runtime.backgroundMode },
-        on: runtime.computerUse, off: !runtime.computerUse, source: "force",
-        experiment: null, experimentResult: null,
-      },
+      "1291166712": gbVal({
+        enabled: runtime.computerUse,
+        appScopedEnabled: runtime.computerUse && runtime.backgroundMode,
+        ...(watchRecordOn ? { watchRecordEnabled: true, watchRecordOutputMode: "trajectory" } : {}),
+      }, runtime.computerUse),
       // Windows 上计算机使用的另一道门：Claude 里是 `process.platform==="win32"&&!X("40173473")` 就不给开，
       // 设置页显示「您的账户尚未启用计算机使用功能」。macOS 不读它。
-      "40173473": {
-        value: runtime.computerUse, on: runtime.computerUse, off: !runtime.computerUse, source: "force",
-        experiment: null, experimentResult: null,
-      },
+      "40173473": gbBool(runtime.computerUse),
       // 账号插件的同步：关着时桌面端不读已装列表、不下载插件、会话里也不挂载（见 pluginApi）。
-      "2340532315": {
-        value: true, on: true, off: false, source: "force", experiment: null, experimentResult: null,
-      },
+      "2340532315": gbBool(true),
       // 连接器登录在应用内完成（见 connectors.mjs）：关着时桌面端不报这个能力，页面会改走经过真 claude.ai 的登录。
-      "600735300": {
-        value: true, on: true, off: false, source: "force", experiment: null, experimentResult: null,
-      },
+      "600735300": gbBool(true),
     };
     // 后台模式的 macOS 版本上限（Claude 内置默认 26.x，系统更新就提示「暂不支持」）。
     // 强制开启时把上限抬到 99，新系统也放行。
     if (runtime.forceBackgroundMode) {
-      features["1346958739"] = {
-        value: { major: 99, minor: 9999 }, on: true, off: false, source: "force",
-        experiment: null, experimentResult: null,
-      };
+      features["1346958739"] = gbVal({ major: 99, minor: 9999 });
+    }
+    // Watch & Record（录屏示教）的麦克风口述通道（coworkCopperHeron）。
+    if (watchRecordOn) {
+      features["2661075028"] = gbBool(true);
+    }
+    // Quick Write（sableOtter）：任意应用光标语音听写与 AI 改写 HUD；同时放开 hushedHeron 全局快捷键。
+    // 客户端校验 model 正则 /^[a-z0-9.-]{1,64}$/，不合规则传兼容名由本地代理映射回当前上游默认模型。
+    if (runtime.quickWrite) {
+      const quickWriteModel = /^[a-z0-9.-]{1,64}$/.test(runtime.model)
+        ? runtime.model
+        : "claude-sonnet-4-6";
+      features["982984741"] = gbVal({
+        enabled: true,
+        model: quickWriteModel,
+        max_tokens: 4096,
+      });
+      features["1366886390"] = gbBool(true);
+    }
+    // 内置 iOS 模拟器（Claude iOS Sim.app）与 Android 模拟器（emulator-grpc-worker）控制 MCP。
+    if (runtime.simulator) {
+      for (const id of [
+        "3577536076", // iOS Simulator (kR)
+        "1403324732", // Android Emulator (AR)
+        "3608536666", // iOS Simulator logs
+        "2852146080", // iOS Simulator auto-restart
+        "1110694084", // Simulator clipboard
+        "3892734450", // Android Emulator setup
+        "2784298314", // Android Emulator logs
+        "1328180239", // Simulator auto-mode rules
+        "596004596",  // Simulator screenshot editor
+        "705531665",  // Simulator screenshot flight
+        "114137935",  // Simulator session scope
+      ]) {
+        features[id] = gbBool(true);
+      }
+    }
+    // ArtifactApps：将 Artifact / Frame 安装为独立 macOS .app（1=安装、2=权限、3=完整访问）。
+    if (runtime.artifactApps) {
+      for (const id of ["2701212339", "3983690295", "3574866070"]) {
+        features[id] = gbBool(true);
+      }
+    }
+    // 内置 Chromium 浏览器面板与 Chrome Web Store 扩展（builtinBrowser / coworkBrowser）。
+    if (runtime.builtinBrowser) {
+      for (const id of [
+        "17519066",
+        "82412199",
+        "519660009",
+        "1310399734",
+        "3990395613",
+        "3424452980",
+        "1951152674",
+      ]) {
+        features[id] = gbBool(true);
+      }
+    }
+    // 并行子会话（sideSessions）。
+    if (runtime.sideSessions) {
+      for (const id of ["2371478310", "134538538"]) {
+        features[id] = gbBool(true);
+      }
     }
     // 开启手机遥控时同时放开桌面端 Remote Control (rc-serve / rcAutoEnable) 与 Cowork Dispatch 开关：
     // 1183214304=isServeGateOn, 3764441751=isAcceptGateOn, 592261068=cardFolderPickerOn,
