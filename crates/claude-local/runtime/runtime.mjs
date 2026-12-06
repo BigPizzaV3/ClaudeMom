@@ -128,6 +128,13 @@ export function runtimeConfig(env = process.env) {
     // 无视 Claude 对后台模式的 macOS 版本上限（见 proxy.mjs 的 /api/desktop/features）。
     // 只认显式的 1：没设置时保持 Claude 自己的限制。
     forceBackgroundMode: env.CLAUDE_LOCAL_FORCE_BACKGROUND_MODE === "1",
+    // Claude Desktop 18.x 隐藏能力开关（均只认显式的 1，默认关，不影响既有行为）：
+    quickWrite: env.CLAUDE_LOCAL_QUICK_WRITE === "1",
+    watchRecord: env.CLAUDE_LOCAL_WATCH_RECORD === "1",
+    simulator: env.CLAUDE_LOCAL_SIMULATOR === "1",
+    artifactApps: env.CLAUDE_LOCAL_ARTIFACT_APPS === "1",
+    builtinBrowser: env.CLAUDE_LOCAL_BUILTIN_BROWSER === "1",
+    sideSessions: env.CLAUDE_LOCAL_SIDE_SESSIONS === "1",
     // Cowork 总开关（GrowthBook yukon_silver，见 proxy.mjs 的 resolvedBootstrap）；没设置时按开。
     cowork: flag("COWORK"),
     // 实验性：有模板时页面外壳也用本机 Claude 自带的版本（见 proxy.mjs 的 useOfficialShell）。
