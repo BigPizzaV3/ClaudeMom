@@ -84,7 +84,7 @@ async function request(instance, pathname, { host, body, type = "application/jso
         path: pathname, method, headers, ...(agent ? { agent } : {}),
       }, (res) => {
         const chunks = [];
-        res.on("error", reject);
+        res.on("error", (error) => reject(new Error(`${method} ${pathname}: ${error.message}\n${service?.output?.() ?? ""}`)));
         res.on("data", (chunk) => chunks.push(chunk));
         res.on("end", () => {
           const bytes = Buffer.concat(chunks);
@@ -101,6 +101,35 @@ async function request(instance, pathname, { host, body, type = "application/jso
   } finally {
     agent?.destroy();
   }
+}
+
+/** 读一条 SSE：拿到第一个事件就断开（流不会自己结束）。走本机端口，带本地网关鉴权。 */
+function openStream(instance, pathname) {
+  return new Promise((resolve, reject) => {
+    const req = http.request({
+      hostname: "127.0.0.1",
+      port: instance.port,
+      path: pathname,
+      method: "GET",
+      headers: { authorization: "Bearer test-local-gateway-token", accept: "text/event-stream" },
+    }, (res) => {
+      let text = "";
+      res.setEncoding("utf8");
+      res.on("data", (chunk) => {
+        text += chunk;
+        if (text.includes("caught_up")) {
+          req.destroy();
+          resolve({ status: res.statusCode, headers: res.headers, text });
+        }
+      });
+      res.on("error", () => {});
+      res.on("end", () => resolve({ status: res.statusCode, headers: res.headers, text }));
+    });
+    req.on("error", (error) => {
+      if (error.code !== "ECONNRESET") reject(new Error(`GET ${pathname}: ${error.message}`));
+    });
+    req.end();
+  });
 }
 
 async function start(extra = {}, runtimeDir = path.join(root, "runtime")) {
@@ -159,6 +188,7 @@ async function stop(instance, signal = false) {
   if (signal) instance.child.kill("SIGTERM");
   else instance.child.stdin.end();
   const result = await Promise.race([instance.closed, delay(5000).then(() => { throw new Error("Managed fixture did not exit"); })]);
+  if (result[0] !== 0) console.error(`MANAGED FIXTURE OUTPUT (exit ${result[0]}):\n${instance.output?.() ?? ""}`);
   assert.equal(result[0], 0);
 }
 
@@ -2250,18 +2280,55 @@ test("Code Projects (/v1/code/channels) share projects.mjs storage, filter sessi
   // 通过 /v1/code/channels 创建项目，同时在 /api/organizations/:org/projects/:id 可见
   const created = await request(service, "/v1/code/channels", {
     host: "claude.ai",
-    body: { name: "Code Space", topic: "Workspace notes", icon: "Folder", color: "blue" },
+    body: {
+      name: "Code Space",
+      topic: "Workspace notes",
+      icon: "Folder",
+      color: "blue",
+      system_prompt_addendum: "Be terse",
+      client_request_id: "create-key-1",
+    },
   });
   assert.equal(created.status, 201);
+  // 原版只认 chan_ 前缀的 id（路由样例 /code/project/chan_…、桌面壳 /^chan_[A-Za-z0-9]{16,120}$/）。
   const channelId = created.json.channel.id;
+  assert.match(channelId, /^chan_[0-9a-f]{32}$/);
   assert.equal(created.json.channel.name, "Code Space");
   assert.equal(created.json.channel.icon, "Folder");
   assert.equal(created.json.channel.color, "blue");
+  assert.equal(created.json.channel.visibility, "private");
+  assert.equal(created.json.channel.archived_at, null);
+  assert.equal(created.json.channel.membership.role, "owner");
+  assert.equal(created.json.channel.system_prompt_addendum, "Be terse");
+  assert.equal(created.json.already_created, false);
 
+  // 同一个 client_request_id 再建一次：原版按幂等键回 already_created
+  const again = await request(service, "/v1/code/channels", {
+    host: "claude.ai",
+    body: { name: "Code Space", client_request_id: "create-key-1" },
+  });
+  assert.equal(again.json.already_created, true);
+  assert.equal(again.json.channel.id, channelId);
+
+  // 列表：页面读 data / next_cursor；space 和 template 两种 scope 本地没有，回空
+  const list = await request(service, "/v1/code/channels?scope=joined&include_members=true&limit=200", { host: "claude.ai" });
+  assert.equal(list.status, 200);
+  assert.ok(list.json.data.some((row) => row.id === channelId));
+  assert.equal(list.json.next_cursor, null);
+  const spaces = await request(service, "/v1/code/channels?scope=space&space_id=sp_1", { host: "claude.ai" });
+  assert.deepEqual(spaces.json.data, []);
+
+  const detail = await request(service, `/v1/code/channels/${channelId}?include_members=true`, { host: "claude.ai" });
+  assert.equal(detail.status, 200);
+  assert.equal(detail.json.channel.id, channelId);
+  assert.equal(detail.json.channel.members.length, 1);
+
+  // chan_ id 和项目 uuid 指向同一个项目（Chat 面板和 Code 面板共用一份存储）
   const projectView = await request(service, `/api/organizations/local/projects/${channelId}`, { host: "claude.ai" });
   assert.equal(projectView.status, 200);
   assert.equal(projectView.json.name, "Code Space");
   assert.equal(projectView.json.description, "Workspace notes");
+  assert.equal(projectView.json.prompt_template, "Be terse");
 
   // 挂一份知识文档和一条会话（经 chat_project_id），并在 /v1/code/sessions?chat_project_id= 下可见
   const docRes = await request(service, `/api/organizations/local/projects/${channelId}/docs`, {
@@ -2277,23 +2344,39 @@ test("Code Projects (/v1/code/channels) share projects.mjs storage, filter sessi
     body: { name: "Channel Task", chat_project_id: channelId },
   });
   assert.equal(convRes.status, 201);
-  assert.equal(convRes.json.project_uuid, channelId);
-  assert.equal(convRes.json.chat_project_id, channelId);
+  // 会话里记的是项目 uuid；Code 面板的 chan_ id 在入口处换算
+  assert.match(convRes.json.project_uuid, /^[0-9a-f-]{36}$/);
+  assert.equal(convRes.json.chat_project_id, convRes.json.project_uuid);
 
   const sessions = await request(service, `/v1/code/sessions?chat_project_id=${channelId}`, { host: "claude.ai" });
   assert.equal(sessions.status, 200);
   assert.equal(sessions.json.sessions.length, 1);
   assert.equal(sessions.json.sessions[0].id, convRes.json.uuid);
+  assert.equal(sessions.json.sessions[0].chat_project_id, channelId);
 
-  // 归档 / 取消归档
+  // 归档 / 取消归档：页面读 archived_at
   const archived = await request(service, `/v1/code/channels/${channelId}/archive`, { host: "claude.ai", body: {} });
   assert.equal(archived.status, 200);
   assert.equal(archived.json.channel.archived, true);
+  assert.ok(archived.json.channel.archived_at);
+  const hidden = await request(service, "/v1/code/channels?scope=joined", { host: "claude.ai" });
+  assert.ok(!hidden.json.data.some((row) => row.id === channelId));
+  const withArchived = await request(service, "/v1/code/channels?scope=joined&include_archived=true", { host: "claude.ai" });
+  assert.ok(withArchived.json.data.some((row) => row.id === channelId));
   const unarchived = await request(service, `/v1/code/channels/${channelId}/unarchive`, { host: "claude.ai", body: {} });
   assert.equal(unarchived.status, 200);
   assert.equal(unarchived.json.channel.archived, false);
+  assert.equal(unarchived.json.channel.archived_at, null);
 
-  // 删除 channel 必须走 deleteProject，清理知识库 blob 与关联会话
+  // 删除 channel 必须走 deleteProject，清理知识库 blob、项目文件目录与关联会话
+  const codeFilesDir = path.join(root, "project-code-files");
+  const write = await request(service, `/v1/code/channels/${channelId}/files:write`, {
+    host: "claude.ai",
+    body: { files: [{ path: "notes.md", content: Buffer.from("hi").toString("base64"), overwrite: true }] },
+  });
+  assert.equal(write.status, 200);
+  assert.ok(fs.existsSync(path.join(codeFilesDir, convRes.json.project_uuid, "notes.md")));
+
   const deleted = await request(service, `/v1/code/channels/${channelId}`, { host: "claude.ai", method: "DELETE" });
   assert.equal(deleted.status, 204);
 
@@ -2304,6 +2387,174 @@ test("Code Projects (/v1/code/channels) share projects.mjs storage, filter sessi
     404,
   );
   assert.equal(fs.readdirSync(blobDir).length, 0);
+  assert.ok(!fs.existsSync(path.join(codeFilesDir, convRes.json.project_uuid)));
+});
+
+test("Code project page endpoints answer with the shapes the 6.x client reads", async () => {
+  const created = await request(service, "/v1/code/channels", { host: "claude.ai", body: { name: "Page Space" } });
+  const id = created.json.channel.id;
+
+  // 时间线 / 线程 / 消息：本地没有云端会话，空列表但形状正确
+  for (const pathname of [
+    `/v1/code/channels/${id}/timeline?include_draft=true`,
+    `/v1/code/channels/${id}/threads`,
+    `/v1/code/channels/${id}/messages`,
+    `/v1/code/channels/${id}/attachments`,
+  ]) {
+    const res = await request(service, pathname, { host: "claude.ai" });
+    assert.equal(res.status, 200);
+    assert.deepEqual(res.json.data, []);
+    assert.equal(res.json.next_cursor, null);
+  }
+
+  // 草稿：写进去再读出来，清空后为 null
+  const draft = await request(service, `/v1/code/channels/${id}/draft`, {
+    host: "claude.ai",
+    method: "PUT",
+    body: { text: "half typed" },
+  });
+  assert.equal(draft.json.draft.text, "half typed");
+  assert.equal((await request(service, `/v1/code/channels/${id}/draft`, { host: "claude.ai" })).json.draft.text, "half typed");
+  const cleared = await request(service, `/v1/code/channels/${id}/draft`, {
+    host: "claude.ai",
+    method: "PUT",
+    body: { text: "   " },
+  });
+  assert.equal(cleared.json.draft, null);
+
+  // 通知设置与默认模型：写进项目，重启前一直有效
+  const notify = await request(service, `/v1/code/channels/${id}/membership`, {
+    host: "claude.ai",
+    method: "PATCH",
+    body: { notify_settings: { muted: true, muted_kinds: ["thread_replies"] }, own_settings: { default_model: "model-x" } },
+  });
+  assert.equal(notify.json.effective_notify_settings.muted, true);
+  const membership = await request(service, `/v1/code/channels/${id}/membership`, { host: "claude.ai" });
+  assert.equal(membership.json.membership.notify_settings.muted, true);
+  assert.equal((await request(service, `/v1/code/channels/${id}/config`, { host: "claude.ai" })).json.default_model, "model-x");
+
+  // 用量类接口回 404（页面按「不可用」处理），不能回形状不对的 200，也不能被当成「项目没了」
+  for (const pathname of [
+    `/v1/code/channels/${id}/usage`,
+    `/v1/code/channels/${id}/files/usage`,
+    `/v1/code/channels/${id}/pull_requests`,
+    `/v1/code/channels/${id}/home_sections`,
+  ]) {
+    const res = await request(service, pathname, { host: "claude.ai" });
+    assert.equal(res.status, 404);
+    assert.notEqual(res.json.error.resource_type, "channel");
+  }
+
+  // 发消息 / 开会话 / 加成员 / 搬会话：明确拒绝，不能落进通用 /v1 兜底
+  const send = await request(service, `/v1/code/channels/${id}/messages`, { host: "claude.ai", body: { body: "hi" } });
+  assert.equal(send.status, 400);
+  assert.equal(send.json.error.reason, "channel_session_unavailable");
+  const start = await request(service, `/v1/code/channels/${id}/session_threads`, {
+    host: "claude.ai",
+    body: { session_id: "session_1", client_request_id: "abcdefgh" },
+  });
+  assert.equal(start.status, 400);
+  const member = await request(service, `/v1/code/channels/${id}/members`, { host: "claude.ai", body: { account_id: "u_1" } });
+  assert.equal(member.status, 400);
+  assert.equal(member.json.error.reason, "multi_member_disabled");
+  const leave = await request(service, `/v1/code/channels/${id}/leave`, { host: "claude.ai", body: {} });
+  assert.equal(leave.status, 400);
+  const importCheck = await request(service, "/v1/code/channels/thread_import_check", { host: "claude.ai", body: { source: {} } });
+  assert.equal(importCheck.status, 400);
+  assert.equal(importCheck.json.error.reason, "thread_import_check_disabled");
+
+  // 空操作：已读 / 在线状态 / 保护 / 状态页刷新
+  for (const pathname of [
+    `/v1/code/channels/${id}/mark_read`,
+    `/v1/code/channels/${id}/client/presence`,
+    `/v1/code/channels/${id}/protection`,
+    `/v1/code/channels/${id}/status_page/refresh`,
+  ]) {
+    const res = await request(service, pathname, { host: "claude.ai", body: {} });
+    assert.equal(res.status, 200);
+  }
+  assert.deepEqual((await request(service, `/v1/code/channels/${id}/headroom`, { host: "claude.ai" })).json, {});
+  assert.deepEqual((await request(service, `/v1/code/channels/${id}/remote-control-preapproval`, { host: "claude.ai" })).json, {
+    folders: [],
+    paths: [],
+  });
+
+  // 不存在的项目：404 且带 resource_type=channel（页面据此把它从缓存里摘掉）
+  const gone = await request(service, "/v1/code/channels/chan_00000000000000000000000000000000", { host: "claude.ai" });
+  assert.equal(gone.status, 404);
+  assert.equal(gone.json.error.resource_type, "channel");
+  // 列表类接口对不存在的项目回空页，不报错
+  const goneTimeline = await request(service, "/v1/code/channels/chan_00000000000000000000000000000000/timeline", { host: "claude.ai" });
+  assert.equal(goneTimeline.status, 200);
+  assert.deepEqual(goneTimeline.json.data, []);
+});
+
+test("Code project files live in a local directory and the project stream stays open", async () => {
+  const created = await request(service, "/v1/code/channels", { host: "claude.ai", body: { name: "Files Space" } });
+  const id = created.json.channel.id;
+
+  const written = await request(service, `/v1/code/channels/${id}/files:write`, {
+    host: "claude.ai",
+    body: { files: [{ path: "docs/readme.md", content: Buffer.from("hello").toString("base64"), overwrite: true }] },
+  });
+  assert.equal(written.status, 200);
+  assert.equal(written.json.results[0].error_reason, "");
+  assert.equal(written.json.results[0].entry.path, "docs/readme.md");
+
+  // 同名且不覆盖：exists
+  const clash = await request(service, `/v1/code/channels/${id}/files:write`, {
+    host: "claude.ai",
+    body: { files: [{ path: "docs/readme.md", content: Buffer.from("x").toString("base64"), overwrite: false }] },
+  });
+  assert.equal(clash.json.results[0].error_reason, "exists");
+
+  const root = await request(service, `/v1/code/channels/${id}/files:list`, { host: "claude.ai", body: { limit: 500 } });
+  assert.equal(root.status, 200);
+  assert.ok(root.json.entries.some((entry) => entry.path === "docs" && entry.is_directory === true));
+  const nested = await request(service, `/v1/code/channels/${id}/files:list`, { host: "claude.ai", body: { path: "docs", limit: 500 } });
+  assert.deepEqual(nested.json.entries.map((entry) => entry.path), ["docs/readme.md"]);
+  assert.equal(nested.json.entries[0].size_bytes, 5);
+
+  const opened = await request(service, `/v1/code/channels/${id}/files:open`, { host: "claude.ai", body: { path: "docs/readme.md" } });
+  assert.equal(opened.json.type, "download");
+  assert.equal(opened.json.size_bytes, 5);
+  assert.equal(Buffer.from(opened.json.data, "base64").toString("utf8"), "hello");
+  const ranged = await request(service, `/v1/code/channels/${id}/files:open`, {
+    host: "claude.ai",
+    body: { path: "docs/readme.md", range_offset: 1, range_length: 3 },
+  });
+  assert.equal(Buffer.from(ranged.json.data, "base64").toString("utf8"), "ell");
+  assert.equal(ranged.json.size_bytes, 5);
+
+  // 越界路径一律拒绝
+  for (const bad of ["../escape.txt", "/etc/passwd", "docs/../../x"]) {
+    const res = await request(service, `/v1/code/channels/${id}/files:open`, { host: "claude.ai", body: { path: bad } });
+    assert.equal(res.status, 400, bad);
+  }
+  const missing = await request(service, `/v1/code/channels/${id}/files:open`, { host: "claude.ai", body: { path: "nope.md" } });
+  assert.equal(missing.status, 404);
+  assert.equal(missing.json.error.resource_type, "file");
+
+  const folder = await request(service, `/v1/code/channels/${id}/files:mkdir`, { host: "claude.ai", body: { path: "src" } });
+  assert.equal(folder.json.entry.is_directory, true);
+  const moved = await request(service, `/v1/code/channels/${id}/files:move`, {
+    host: "claude.ai",
+    body: { source_path: "docs/readme.md", destination_path: "src/readme.md" },
+  });
+  assert.equal(moved.json.entry.path, "src/readme.md");
+  const removed = await request(service, `/v1/code/channels/${id}/files:delete`, { host: "claude.ai", body: { path: "src/readme.md" } });
+  assert.equal(removed.status, 200);
+  const directUpload = await request(service, `/v1/code/channels/${id}/files:beginUpload`, { host: "claude.ai", body: { size_bytes: 10 } });
+  assert.equal(directUpload.status, 400);
+  assert.equal(directUpload.json.error.reason, "project_files_direct_upload_disabled");
+
+  // 两条 SSE：页面只要求 text/event-stream，并且要能收到 caught_up
+  for (const pathname of ["/v1/code/channels/stream?events=channels", `/v1/code/channels/${id}/messages/stream`]) {
+    const stream = await openStream(service, pathname);
+    assert.equal(stream.status, 200);
+    assert.match(stream.headers["content-type"], /text\/event-stream/);
+    assert.match(stream.text, /event: caught_up/);
+  }
 });
 
 test("Artifacts proxy enforces MCP origin/subdomain auth, raw preview isolation, and serves viewer shell", async () => {

@@ -36,6 +36,8 @@ export function validProject(project) {
     isDate(project.created_at) && isDate(project.updated_at) &&
     (project.archived_at === null || isDate(project.archived_at)) &&
     isRecord(project.settings) &&
+    // Code 面板的附加状态（通知设置、草稿、默认环境 / 模型、插件 id、client_request_id）。
+    (project.channel === undefined || isRecord(project.channel) && JSON.stringify(project.channel).length <= 256 * 1024) &&
     Array.isArray(project.docs) && project.docs.length <= 5000 && project.docs.every((doc) =>
       isRecord(doc) && isUuid(doc.uuid) && isText(doc.file_name, 1024) &&
       Number.isSafeInteger(doc.content_length) && isDate(doc.created_at)) &&
@@ -300,7 +302,7 @@ export function withProjectMessages(gated) {
  * `removeConversation(uuid)`：删掉一个会话。
  * `json` / `readBody` / `decodeJsonBody`：proxy 的响应和读请求体的工具。
  */
-export function createProjectApi({ projects, blobs, account, changed, conversations, conversationRecord, removeConversation, json, readBody, decodeJsonBody }) {
+export function createProjectApi({ projects, blobs, account, changed, conversations, conversationRecord, removeConversation, json, readBody, decodeJsonBody, codeFilesRoot = null }) {
   const creator = () => ({ uuid: account.uuid, full_name: account.name, email_address: account.email });
 
   function docRecord(doc, { content = false } = {}) {
@@ -374,7 +376,7 @@ export function createProjectApi({ projects, blobs, account, changed, conversati
   /** 按列表接口的查询参数筛选、排序、分页。 */
   function listed(params) {
     let rows = [...projects.values()];
-    const uuids = params.getAll("uuids");
+    const uuids = params.getAll("uuids").map((id) => getProject(id)?.uuid ?? id);
     if (uuids.length) rows = rows.filter((project) => uuids.includes(project.uuid));
     const archived = params.get("is_archived");
     if (archived === "true") rows = rows.filter((project) => project.archived_at);
@@ -515,8 +517,10 @@ export function createProjectApi({ projects, blobs, account, changed, conversati
     if (method === "POST" && (route === "chat_conversations/move_many" || route === "projects/move_conversations")) {
       readBody(req, (raw) => {
         const body = decodeJsonBody(req, raw);
-        const target = typeof body.project_uuid === "string" && body.project_uuid ? body.project_uuid : null;
-        if (target !== null && !projects.has(target)) return notFound(res);
+        const requested = typeof body.project_uuid === "string" && body.project_uuid ? body.project_uuid : null;
+        // 会话里记的永远是内部 uuid；Code 面板传进来的 chan_ id 先换算。
+        const target = requested === null ? null : getProject(requested)?.uuid ?? null;
+        if (requested !== null && target === null) return notFound(res);
         const ids = new Set(Array.isArray(body.conversation_uuids) ? body.conversation_uuids : []);
         const moved = [];
         for (const conv of conversations()) {
@@ -588,7 +592,7 @@ export function createProjectApi({ projects, blobs, account, changed, conversati
 
     const match = /^projects\/([^/]+)(?:\/(.+))?$/.exec(route);
     if (!match) return false;
-    const project = projects.get(match[1]);
+    const project = getProject(match[1]);
     const sub = match[2] ?? "";
     if (!project) {
       // 不认识的项目：列表类回空页，别的回 404。
@@ -766,27 +770,119 @@ export function createProjectApi({ projects, blobs, account, changed, conversati
     return false;
   }
 
-  /** Code 面板 6.x 的 channel 行形状（与本地 project 存储共用同一份实体）。 */
-  function channelView(project) {
+  // ── Code 面板（6.x）的 Projects：/v1/code/channels* ─────────────
+  //
+  // 原版（Claude Desktop 18.35363.2 自带的 ion 页面）把 Code 面板里的「项目」叫 channel：
+  //   · 列表  GET  /v1/code/channels?scope=joined|all|space&include_members&include_archived
+  //           &include_needs_attention_thread_count&template&limit&cursor  → { data, next_cursor }
+  //   · 详情  GET  /v1/code/channels/:id            → { channel }
+  //   · 新建  POST /v1/code/channels                → { channel, already_created }
+  //   · 改删  PATCH / DELETE /v1/code/channels/:id  → { channel } / 204
+  //   · 归档  POST /:id/archive、/:id/unarchive、/:id/join、/:id/leave、/:id/mark_read
+  //   · 项目页启动时还会读：timeline、threads/:id、messages、draft、membership、members、config、
+  //     headroom、usage、files/usage、pull_requests、custom_views、home_sections、plugins、routines、
+  //     attachments，以及两条 SSE：/v1/code/channels/stream 和 /:id/messages/stream。
+  //   · 项目文件：files:list / files:write / files:open / files:mkdir / files:move / files:delete。
+  //
+  // 原版对 id 的格式很挑：路由样例是 /code/project/chan_\w{1,120}，桌面壳和主进程用
+  // /^chan_[A-Za-z0-9_-]{1,120}$/（桌面壳还要求 16 位以上纯字母数字），在线状态、记忆迁移、
+  // 连接器绑定都先判 `startsWith("chan_")`。所以对外一律用 chan_<uuid 去横线>，内部仍按 uuid 存。
+
+  /** 对外的 channel id：chan_ + 去掉横线的项目 uuid（32 位十六进制，满足原版两种正则）。 */
+  function channelIdOf(uuid) {
+    return `chan_${String(uuid).replace(/-/g, "").toLowerCase()}`;
+  }
+
+  /** channel id 或项目 uuid → 项目 uuid；认不出返回 null。 */
+  function resolveId(id) {
+    if (typeof id !== "string" || !id) return null;
+    if (isUuid(id)) return projects.has(id) ? id : (projects.has(id.toLowerCase()) ? id.toLowerCase() : id);
+    const hex = /^chan_([0-9a-f]{32})$/i.exec(id)?.[1];
+    if (!hex) return null;
+    const uuid = `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`.toLowerCase();
+    return uuid;
+  }
+
+  function getProject(id) {
+    const uuid = resolveId(id);
+    return uuid ? projects.get(uuid) ?? projects.get(String(id)) ?? null : null;
+  }
+
+  /** 项目上的 Code 面板附加状态（通知设置、草稿、默认环境/模型、插件、未读）。 */
+  function channelState(project) {
+    if (!isRecord(project.channel)) project.channel = {};
+    return project.channel;
+  }
+
+  const OWN_SETTING_KEYS = ["default_environment_id", "default_model", "channel_session_model", "effort_level"];
+  const OWN_SETTING_CLEARS = {
+    clear_default_environment_id: "default_environment_id",
+    clear_default_model: "default_model",
+    clear_default_channel_session_model: "channel_session_model",
+  };
+
+  function applySettings(current, patch) {
+    const next = { ...(isRecord(current) ? current : {}) };
+    for (const key of OWN_SETTING_KEYS) {
+      if (typeof patch[key] === "string") next[key] = patch[key].slice(0, 256);
+      else if (patch[key] === null) delete next[key];
+    }
+    for (const [flag, key] of Object.entries(OWN_SETTING_CLEARS)) if (patch[flag] === true) delete next[key];
+    return next;
+  }
+
+  const DEFAULT_NOTIFY = { muted: false, muted_kinds: [] };
+  const notifySettings = (state) => (isRecord(state.notify_settings)
+    ? { muted: state.notify_settings.muted === true, muted_kinds: Array.isArray(state.notify_settings.muted_kinds) ? state.notify_settings.muted_kinds.filter((kind) => typeof kind === "string").slice(0, 32) : [] }
+    : { ...DEFAULT_NOTIFY });
+
+  function membershipView(project) {
+    const state = channelState(project);
     return {
-      id: project.uuid,
-      channel_id: project.uuid,
+      account_id: account.uuid,
+      role: "owner",
+      joined_at: project.created_at,
+      notify_level: "all",
+      notify_settings: notifySettings(state),
+    };
+  }
+
+  const memberRow = () => ({ account_id: account.uuid, role: "owner", joined_at: now(), through_group: false });
+
+  /** channel 行：字段名按原版页面读的那一套（archived_at / membership / last_activity_at / stats …）。 */
+  function channelView(project) {
+    const state = channelState(project);
+    const id = channelIdOf(project.uuid);
+    const own = isRecord(state.own_settings) ? state.own_settings : {};
+    return {
+      id,
+      channel_id: id,
+      project_uuid: project.uuid,
       name: project.name,
       visibility: project.is_private ? "private" : "public",
       is_private: project.is_private !== false,
       topic: project.description || "",
+      description: project.description || "",
       icon: project.settings?.channel_icon ?? null,
       color: project.settings?.channel_color ?? null,
       archived: Boolean(project.archived_at),
       is_archived: Boolean(project.archived_at),
+      archived_at: project.archived_at ?? null,
+      disabled_at: null,
+      disabled_by_plan: false,
+      paused: false,
+      paused_at: null,
       created_at: project.created_at,
       updated_at: project.updated_at,
+      last_activity_at: lastActivity(project),
+      last_message_at: typeof state.last_message_at === "string" ? state.last_message_at : null,
       creator: creator(),
       created_by_account_id: account.uuid,
       caller_relations: ["owner"],
       caller_through_group: false,
-      // 侧栏与详情页通过 members 判断当前账号是否已加入该 channel。
-      members: [{ account_id: account.uuid, role: "owner", through_group: false }],
+      caller_own_project: true,
+      membership: membershipView(project),
+      members: [{ ...memberRow(), joined_at: project.created_at }],
       members_truncated: false,
       member_count: 1,
       group_count: 0,
@@ -795,8 +891,199 @@ export function createProjectApi({ projects, blobs, account, changed, conversati
       space_id: null,
       has_unread: false,
       unread_count: 0,
+      needs_attention_thread_count: 0,
+      tasks_enabled: false,
+      tasks_multiplayer: false,
+      template: null,
+      stats: { session_count: conversations().filter((conv) => conv.project_uuid === project.uuid).length },
+      private_chat_features: [],
+      system_prompt_addendum: project.prompt_template || "",
+      memory_enabled: true,
+      default_environment_id: own.default_environment_id ?? null,
+      default_model: own.default_model ?? null,
+      channel_session_model: own.channel_session_model ?? null,
     };
   }
+
+  /** 原版错误信封：reason 走 error.reason，资源类型走 error.resource_type（404 + channel 会让页面把项目摘掉）。 */
+  // json() 没有返回值：这几个辅助函数统一回 true，表示「这个请求已经应答」。
+  const refuse = (res, reason, message, code = 400) => (json(res, {
+    type: "error",
+    error: { type: code === 404 ? "not_found_error" : "invalid_request_error", message, reason },
+  }, code), true);
+  const channelGone = (res) => (json(res, {
+    type: "error",
+    error: { type: "not_found_error", message: "Project not found", reason: "channel_not_found", resource_type: "channel" },
+  }, 404), true);
+  const resourceGone = (res, resourceType) => (json(res, {
+    type: "error",
+    error: { type: "not_found_error", message: "Not found", reason: `${resourceType}_not_found`, resource_type: resourceType },
+  }, 404), true);
+  const emptyPage = () => ({ data: [], items: [], threads: [], next_cursor: null, has_more: false, cursor: null });
+
+  /** SSE：页面只要求 content-type 是 text/event-stream，认 caught_up 事件，其余靠心跳保活。 */
+  function streamEvents(res) {
+    res.writeHead(200, {
+      "content-type": "text/event-stream; charset=utf-8",
+      "cache-control": "no-store",
+      connection: "keep-alive",
+      "x-accel-buffering": "no",
+    });
+    res.write("event: caught_up\ndata: {}\n\n");
+    const timer = setInterval(() => {
+      try { res.write(": keepalive\n\n"); } catch { /* 连接已断，close 里清理 */ }
+    }, 20000);
+    timer.unref?.();
+    const end = () => { clearInterval(timer); try { res.end(); } catch { /* 已结束 */ } };
+    res.on("close", end);
+    res.on("error", end);
+    return true;
+  }
+
+  /** 项目文件（Code 面板的「文件」页）：每个项目一个目录，路径一律相对项目根。 */
+  function createCodeFiles(root) {
+    if (!root) return null;
+    const MAX_FILE_BYTES = 32 * 1024 * 1024;
+    const MAX_ENTRIES = 5000;
+    const base = (project) => path.join(root, project.uuid);
+    const resolve = (project, rel, { allowRoot = false } = {}) => {
+      if (typeof rel !== "string") return null;
+      const cleaned = rel.replace(/\\/g, "/");
+      // 路径必须是项目内的相对路径：绝对路径直接拒绝（不是把它当相对路径用）。
+      if (cleaned.startsWith("/")) return null;
+      if (cleaned === "") return allowRoot ? { rel: "", full: base(project) } : null;
+      const normalized = path.posix.normalize(cleaned);
+      const segments = normalized.split("/");
+      if (path.posix.isAbsolute(normalized) || normalized === "." || normalized.startsWith("..") ||
+        segments.some((part) => part === "" || part === "." || part === "..")) return null;
+      const full = path.join(base(project), ...segments);
+      if (full !== base(project) && !full.startsWith(base(project) + path.sep)) return null;
+      return { rel: normalized, full };
+    };
+    const entryOf = (rel, full) => {
+      const stat = fs.statSync(full);
+      return {
+        path: rel,
+        is_directory: stat.isDirectory(),
+        size_bytes: stat.isDirectory() ? 0 : stat.size,
+        created_at: new Date(stat.mtimeMs).toISOString(),
+      };
+    };
+    const walk = (dir, rel, recursive, out) => {
+      if (out.length >= MAX_ENTRIES) return;
+      let names;
+      try { names = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+      names.sort((a, b) => Number(b.isDirectory()) - Number(a.isDirectory()) || a.name.localeCompare(b.name));
+      for (const item of names) {
+        if (out.length >= MAX_ENTRIES) return;
+        const childRel = rel ? `${rel}/${item.name}` : item.name;
+        const childFull = path.join(dir, item.name);
+        let stat;
+        try { stat = fs.statSync(childFull); } catch { continue; }
+        const isDirectory = stat.isDirectory();
+        out.push({ path: childRel, is_directory: isDirectory, size_bytes: isDirectory ? 0 : stat.size, created_at: new Date(stat.mtimeMs).toISOString() });
+        if (isDirectory && recursive) walk(childFull, childRel, recursive, out);
+      }
+    };
+    return {
+      list(project, relPath, { recursive = false, limit = 500 } = {}) {
+        const dir = resolve(project, relPath ?? "", { allowRoot: true });
+        if (!dir) return { error: "invalid_path" };
+        let stat;
+        try { stat = fs.statSync(dir.full); } catch { return { entries: [], cursor: null }; }
+        if (!stat.isDirectory()) return { error: "not_a_directory" };
+        const entries = [];
+        walk(dir.full, dir.rel, recursive === true, entries);
+        const capped = Math.min(Math.max(1, Number(limit) || 500), MAX_ENTRIES);
+        return { entries: entries.slice(0, capped), cursor: null };
+      },
+      write(project, files) {
+        if (!Array.isArray(files) || files.length === 0 || files.length > 100) return { error: "batch_size_out_of_range" };
+        const results = [];
+        for (const file of files) {
+          const target = resolve(project, file?.path);
+          if (!target) { results.push({ error_reason: "invalid_path" }); continue; }
+          let data;
+          try { data = Buffer.from(String(file?.content ?? ""), "base64"); } catch { results.push({ error_reason: "write_failed" }); continue; }
+          if (data.length > MAX_FILE_BYTES) { results.push({ error_reason: "file_too_large" }); continue; }
+          if (file?.overwrite !== true && fs.existsSync(target.full)) { results.push({ error_reason: "exists" }); continue; }
+          try {
+            fs.mkdirSync(path.dirname(target.full), { recursive: true, mode: 0o700 });
+            fs.writeFileSync(target.full, data, { mode: 0o600 });
+            results.push({ entry: entryOf(target.rel, target.full), error_reason: "" });
+          } catch { results.push({ error_reason: "write_failed" }); }
+        }
+        return { results };
+      },
+      open(project, rel, { offset, length } = {}) {
+        const target = resolve(project, rel);
+        if (!target) return { error: "invalid_path" };
+        let stat;
+        try { stat = fs.statSync(target.full); } catch { return { error: "not_found" }; }
+        if (!stat.isFile()) return { error: "not_found" };
+        const total = stat.size;
+        const start = Number.isSafeInteger(offset) && offset >= 0 ? Math.min(offset, total) : 0;
+        const want = Number.isSafeInteger(length) && length >= 0 ? Math.min(length, total - start) : total - start;
+        let chunk = Buffer.alloc(0);
+        try {
+          const handle = fs.openSync(target.full, "r");
+          try {
+            chunk = Buffer.alloc(want);
+            const read = fs.readSync(handle, chunk, 0, want, start);
+            if (read < want) chunk = chunk.subarray(0, read);
+          } finally { fs.closeSync(handle); }
+        } catch { return { error: "read_failed" }; }
+        return {
+          type: "download",
+          path: target.rel,
+          data: chunk.toString("base64"),
+          size_bytes: total,
+          content_revision: `${total}:${Math.trunc(stat.mtimeMs)}`,
+        };
+      },
+      mkdir(project, rel) {
+        const target = resolve(project, rel);
+        if (!target) return { error: "invalid_path" };
+        if (fs.existsSync(target.full)) return { error: "exists" };
+        try { fs.mkdirSync(target.full, { recursive: true, mode: 0o700 }); } catch { return { error: "write_failed" }; }
+        return { entry: entryOf(target.rel, target.full) };
+      },
+      move(project, from, to) {
+        const source = resolve(project, from);
+        const destination = resolve(project, to);
+        if (!source || !destination) return { error: "invalid_path" };
+        if (!fs.existsSync(source.full)) return { error: "not_found" };
+        if (fs.existsSync(destination.full)) return { error: "exists" };
+        try {
+          fs.mkdirSync(path.dirname(destination.full), { recursive: true, mode: 0o700 });
+          fs.renameSync(source.full, destination.full);
+        } catch { return { error: "write_failed" }; }
+        return { entry: entryOf(destination.rel, destination.full) };
+      },
+      remove(project, rel, recursive) {
+        const target = resolve(project, rel);
+        if (!target) return { error: "invalid_path" };
+        let stat;
+        try { stat = fs.statSync(target.full); } catch { return { error: "not_found" }; }
+        try {
+          if (stat.isDirectory()) {
+            if (recursive !== true && fs.readdirSync(target.full).length > 0) return { error: "not_empty" };
+            fs.rmSync(target.full, { recursive: true, force: true });
+          } else {
+            fs.rmSync(target.full, { force: true });
+          }
+        } catch { return { error: "write_failed" }; }
+        return { deleted: target.rel };
+      },
+      removeAll(project) {
+        try { fs.rmSync(base(project), { recursive: true, force: true }); } catch { /* 目录不存在 */ }
+      },
+    };
+  }
+
+  const codeFiles = createCodeFiles(codeFilesRoot);
+
+  const filesUnavailable = (res) => refuse(res, "project_files_disabled", "本地模式没有项目文件目录（没有状态文件）", 501);
 
   /**
    * Code 面板（6.x）的 Projects 接口 `/v1/code/channels*`。
@@ -804,27 +1091,42 @@ export function createProjectApi({ projects, blobs, account, changed, conversati
    * 不会出现双份存储或删项目残留知识文件 / 悬空会话引用的问题。
    */
   function handleChannels(req, res, url, p) {
-    const match = /^\/v1\/code\/channels(?:\/([^/]+))?(\/.*)?$/.exec(p);
+    const match = /^\/v1\/code\/channels(?:\/([^/]+))?((?:\/.*)?)$/.exec(p);
     if (!match) return false;
     const method = req.method;
-    let id = null;
+    let rawId = null;
     if (match[1]) {
-      try {
-        id = decodeURIComponent(match[1]);
-      } catch {
-        return notFound(res), true;
-      }
+      try { rawId = decodeURIComponent(match[1]); } catch { return channelGone(res), true; }
     }
     const sub = match[2] || "";
 
-    if (!id) {
+    // ── 不带项目 id 的接口 ──
+    if (rawId === "stream") return method === "GET" ? streamEvents(res) : false;
+    if (rawId === "thread_import_check") {
+      // 把 Chat 会话搬进 Code 项目：原版 400 + reason=thread_import_check_disabled 时页面显示「不可用」。
+      return method === "POST"
+        ? (readBody(req, () => refuse(res, "thread_import_check_disabled", "本地模式不支持把会话搬进 Code 项目")), true)
+        : false;
+    }
+    if (rawId === "thread_import_report") return method === "POST" ? (readBody(req, () => json(res, {})), true) : false;
+
+    if (!rawId) {
+      if (sub) return refuse(res, "unsupported_endpoint", `Unsupported channels endpoint: ${sub}`, 404), true;
       if (method === "GET") {
-        const includeArchived = url.searchParams.get("include_archived") === "true";
-        const rows = [...projects.values()]
-          .filter((project) => includeArchived || !project.archived_at)
-          .sort((a, b) => lastActivity(b).localeCompare(lastActivity(a)))
-          .map(channelView);
-        json(res, { channels: rows, data: rows, items: rows, has_more: false, next_cursor: null });
+        const params = url.searchParams;
+        const scope = params.get("scope") ?? "joined";
+        const includeArchived = params.get("include_archived") === "true";
+        const template = params.get("template");
+        // 本地没有空间（space）和项目模板，这两种 scope 直接空列表。
+        let rows = scope === "space" || template
+          ? []
+          : [...projects.values()].filter((project) => includeArchived || !project.archived_at);
+        rows.sort((a, b) => lastActivity(b).localeCompare(lastActivity(a)));
+        const limit = Math.min(200, Math.max(1, Number.parseInt(params.get("limit") ?? "200", 10) || 200));
+        const cursor = Math.max(0, Number.parseInt(params.get("cursor") ?? "0", 10) || 0);
+        const page = rows.slice(cursor, cursor + limit).map(channelView);
+        const next = cursor + limit < rows.length ? String(cursor + limit) : null;
+        json(res, { data: page, channels: page, items: page, next_cursor: next, has_more: next !== null });
         return true;
       }
       if (method === "POST") {
@@ -833,6 +1135,15 @@ export function createProjectApi({ projects, blobs, account, changed, conversati
           const name = typeof body.name === "string" ? body.name.trim().slice(0, 1024) : "";
           if (!name) {
             return json(res, { type: "error", error: { type: "invalid_request_error", message: "Project name is required" } }, 400);
+          }
+          // 原版支持 client_request_id 幂等：同一个 key 再建一次返回 already_created。
+          const requestId = typeof body.client_request_id === "string" ? body.client_request_id.slice(0, 128) : null;
+          if (requestId) {
+            for (const existing of projects.values()) {
+              if (channelState(existing).client_request_id === requestId) {
+                return json(res, { channel: channelView(existing), already_created: true });
+              }
+            }
           }
           const at = now();
           const settings = {};
@@ -843,7 +1154,7 @@ export function createProjectApi({ projects, blobs, account, changed, conversati
             name,
             description: "",
             prompt_template: "",
-            is_private: body.visibility !== "public",
+            is_private: body.visibility !== "public" && body.visibility !== "space" && body.visibility !== "members_only",
             is_starred: false,
             type: null,
             subtype: null,
@@ -854,78 +1165,346 @@ export function createProjectApi({ projects, blobs, account, changed, conversati
             docs: [],
             files: [],
           };
-          update(project, { description: typeof body.topic === "string" ? body.topic : body.description });
+          const topic = typeof body.topic === "string" ? body.topic : body.description;
+          update(project, {
+            description: topic,
+            prompt_template: typeof body.system_prompt_addendum === "string" ? body.system_prompt_addendum : undefined,
+          });
+          const state = channelState(project);
+          if (requestId) state.client_request_id = requestId;
+          if (typeof body.creation_source === "string") state.creation_source = body.creation_source.slice(0, 64);
+          if (typeof body.default_environment_id === "string") {
+            state.own_settings = applySettings(state.own_settings, { default_environment_id: body.default_environment_id });
+          }
           projects.set(project.uuid, project);
           changed();
-          json(res, { channel: channelView(project) }, 201);
+          json(res, { channel: channelView(project), already_created: false }, 201);
         });
         return true;
       }
       return false;
     }
 
-    const project = projects.get(id);
-    if (sub === "/config") return json(res, { channel_id: id, default_environment_id: null }), true;
-    if (sub === "/remote-control-preapproval") return json(res, { folders: [], paths: [] }), true;
-    if (sub === "/threads" || sub === "/timeline") {
-      return json(res, { data: [], items: [], threads: [], has_more: false, next_cursor: null }), true;
-    }
-    if (!project) return notFound(res), true;
+    const id = channelIdOf(resolveId(rawId) ?? rawId);
+    const project = getProject(rawId);
 
-    if (sub === "/archive" || sub === "/unarchive") {
-      if (method === "POST") {
-        readBody(req, () => {
-          project.archived_at = sub === "/archive" ? now() : null;
-          if (sub === "/archive") project.is_starred = false;
-          project.updated_at = now();
+    // 项目页启动时无条件会开的 SSE：/channels/:id/messages/stream。
+    if (sub === "/messages/stream") return method === "GET" ? streamEvents(res) : false;
+
+    // 项目不存在：列表类回空页，别的回 404（带 resource_type=channel，页面会把它从缓存里摘掉）。
+    if (!project) {
+      if (method === "GET" && /^\/(timeline|threads|messages|attachments)$/.test(sub)) return json(res, emptyPage()), true;
+      return channelGone(res), true;
+    }
+
+    const state = channelState(project);
+
+    // ── 项目本体 ──
+    if (sub === "") {
+      if (method === "GET") {
+        const view = channelView(project);
+        return json(res, { ...view, channel: view }), true;
+      }
+      if (method === "PATCH" || method === "PUT") {
+        readBody(req, (raw) => {
+          const body = decodeJsonBody(req, raw);
+          if (body.name !== undefined) {
+            const name = typeof body.name === "string" ? body.name.trim().slice(0, 1024) : "";
+            if (!name) {
+              return json(res, { type: "error", error: { type: "invalid_request_error", message: "Project name is required" } }, 400);
+            }
+            project.name = name;
+          }
+          const description = typeof body.topic === "string" ? body.topic : body.description;
+          const patch = {
+            ...(typeof description === "string" ? { description } : {}),
+            ...(body.visibility !== undefined ? { is_private: body.visibility !== "public" && body.visibility !== "space" && body.visibility !== "members_only" } : {}),
+            ...(typeof body.system_prompt_addendum === "string" ? { prompt_template: body.system_prompt_addendum } : {}),
+            ...(typeof body.is_archived === "boolean" ? { is_archived: body.is_archived } : {}),
+          };
+          if (body.icon !== undefined) {
+            project.settings = { ...project.settings, channel_icon: typeof body.icon === "string" ? body.icon.slice(0, 64) : null };
+          }
+          if (body.color !== undefined) {
+            project.settings = { ...project.settings, channel_color: typeof body.color === "string" ? body.color.slice(0, 64) : null };
+          }
+          if (isRecord(body.own_settings)) state.own_settings = applySettings(state.own_settings, body.own_settings);
+          update(project, patch);
           changed();
           json(res, { channel: channelView(project) });
         });
         return true;
       }
+      if (method === "DELETE") {
+        deleteProject(project);
+        codeFiles?.removeAll(project);
+        changed();
+        res.writeHead(204, { "content-length": 0 });
+        res.end();
+        return true;
+      }
       return false;
     }
-    if (sub) return false;
 
-    if (method === "GET") {
-      const view = channelView(project);
-      return json(res, { ...view, channel: view }), true;
-    }
-    if (method === "PATCH" || method === "PUT") {
-      readBody(req, (raw) => {
-        const body = decodeJsonBody(req, raw);
-        if (body.name !== undefined) {
-          const name = typeof body.name === "string" ? body.name.trim().slice(0, 1024) : "";
-          if (!name) {
-            return json(res, { type: "error", error: { type: "invalid_request_error", message: "Project name is required" } }, 400);
-          }
-          project.name = name;
-        }
-        const description = typeof body.topic === "string" ? body.topic : body.description;
-        const patch = {
-          ...(typeof description === "string" ? { description } : {}),
-          ...(body.visibility !== undefined ? { is_private: body.visibility !== "public" } : {}),
-        };
-        if (body.icon !== undefined) {
-          project.settings = { ...project.settings, channel_icon: typeof body.icon === "string" ? body.icon.slice(0, 64) : null };
-        }
-        if (body.color !== undefined) {
-          project.settings = { ...project.settings, channel_color: typeof body.color === "string" ? body.color.slice(0, 64) : null };
-        }
-        update(project, patch);
+    // ── 归档 / 加入 / 退出 / 已读 / 在线状态 ──
+    if (sub === "/archive" || sub === "/unarchive") {
+      if (method !== "POST") return false;
+      return readBody(req, () => {
+        project.archived_at = sub === "/archive" ? now() : null;
+        if (sub === "/archive") project.is_starred = false;
+        project.updated_at = now();
         changed();
         json(res, { channel: channelView(project) });
-      });
-      return true;
+      }), true;
     }
-    if (method === "DELETE") {
-      deleteProject(project);
-      changed();
-      res.writeHead(204, { "content-length": 0 });
-      res.end();
-      return true;
+    if (sub === "/join") {
+      return method === "POST" ? (readBody(req, () => json(res, { channel: channelView(project) })), true) : false;
     }
-    return false;
+    if (sub === "/leave") {
+      // 只有自己一个人，owner 不能退出（退出等于删项目，页面会另外走删除确认）。
+      return method === "POST"
+        ? (readBody(req, () => refuse(res, "owner_cannot_leave", "本地模式只有你一个人，不能退出项目；删除项目请用「删除」。")), true)
+        : false;
+    }
+    if (sub === "/mark_read") {
+      return method === "POST" ? (readBody(req, () => { state.last_read_at = now(); changed(); json(res, {}); }), true) : false;
+    }
+    if (sub === "/client/presence") {
+      return method === "POST" ? (readBody(req, () => json(res, {})), true) : false;
+    }
+
+    // ── 成员与通知设置 ──
+    if (sub === "/membership") {
+      if (method === "GET") return json(res, { membership: membershipView(project) }), true;
+      if (method !== "PATCH" && method !== "PUT") return false;
+      return readBody(req, (raw) => {
+        const body = decodeJsonBody(req, raw);
+        if (isRecord(body.notify_settings)) {
+          state.notify_settings = {
+            muted: body.notify_settings.muted === true,
+            muted_kinds: Array.isArray(body.notify_settings.muted_kinds)
+              ? body.notify_settings.muted_kinds.filter((kind) => typeof kind === "string").slice(0, 32)
+              : [],
+          };
+        }
+        if (isRecord(body.own_settings)) state.own_settings = applySettings(state.own_settings, body.own_settings);
+        changed();
+        json(res, { membership: membershipView(project), effective_notify_settings: notifySettings(state) });
+      }), true;
+    }
+    if (sub === "/members") {
+      const rows = [{ ...memberRow(), joined_at: project.created_at }];
+      if (method === "GET") return json(res, { members: rows, members_truncated: false, data: rows, items: rows }), true;
+      // 本地只有自己一个人：加人 / 删人都明确拒绝，页面会提示「无法添加成员」。
+      return method === "POST"
+        ? (readBody(req, () => refuse(res, "multi_member_disabled", "本地模式只有你一个人，不能添加成员。")), true)
+        : false;
+    }
+    if (/^\/members\/[^/]+$/.test(sub)) {
+      return method === "DELETE"
+        ? refuse(res, "multi_member_disabled", "本地模式只有你一个人，不能移除成员。")
+        : false;
+    }
+
+    // ── 项目页内容：时间线 / 线程 / 消息（本地没有云端会话，一律空列表） ──
+    if (sub === "/timeline") {
+      if (method !== "GET") return false;
+      const page = emptyPage();
+      if (url.searchParams.get("include_draft") === "true") page.draft = state.draft ?? null;
+      return json(res, page), true;
+    }
+    if (sub === "/threads") return method === "GET" ? (json(res, emptyPage()), true) : false;
+    if (/^\/threads\/[^/]+$/.test(sub)) return method === "GET" ? (json(res, emptyPage()), true) : (resourceGone(res, "thread"), true);
+    if (sub === "/threads:import") {
+      return method === "POST"
+        ? (readBody(req, () => refuse(res, "thread_import_disabled", "本地模式不支持把会话搬进 Code 项目。")), true)
+        : false;
+    }
+    if (sub === "/session_threads") {
+      // 原版：把一个云端 Claude Code 会话挂进项目。本地会话没有云端 worker，明确拒绝。
+      return method === "POST"
+        ? (readBody(req, () => refuse(res, "channel_session_unavailable", "本地模式没有云端会话，不能在项目里开会话；请在 Code 页签直接新建会话。")), true)
+        : false;
+    }
+    if (sub === "/messages") {
+      if (method === "GET") return json(res, emptyPage()), true;
+      return method === "POST"
+        ? (readBody(req, () => refuse(res, "channel_session_unavailable", "本地模式没有云端会话，不能在项目里发消息；请在 Code 页签直接新建会话。")), true)
+        : false;
+    }
+    if (sub === "/messages:search") return method === "POST" ? (readBody(req, () => json(res, { ...emptyPage(), results: [] })), true) : false;
+    if (/^\/messages\/[^/]+\/reactions$/.test(sub)) return resourceGone(res, "message");
+    if (/^\/messages\/[^/]+$/.test(sub)) return resourceGone(res, "message");
+
+    // ── 草稿（项目输入框里没发出去的文字，重启后还在） ──
+    if (sub === "/draft") {
+      if (method === "GET") {
+        const threadId = url.searchParams.get("thread_id");
+        const draft = isRecord(state.draft) && (!threadId || !state.draft.thread_id || state.draft.thread_id === threadId)
+          ? state.draft
+          : null;
+        return json(res, { draft }), true;
+      }
+      if (method !== "PUT" && method !== "POST") return false;
+      return readBody(req, (raw) => {
+        const body = decodeJsonBody(req, raw);
+        const text = typeof body.text === "string" ? body.text.slice(0, 32768) : "";
+        if (!text.trim()) {
+          delete state.draft;
+          changed();
+          return json(res, { draft: null });
+        }
+        state.draft = {
+          text,
+          ...(typeof body.thread_id === "string" ? { thread_id: body.thread_id.slice(0, 128) } : {}),
+          updated_at: now(),
+          source: "CHANNEL_DRAFT_SOURCE_SELF",
+        };
+        changed();
+        json(res, { draft: state.draft });
+      }), true;
+    }
+
+    // ── 配置（默认环境 / 模型） ──
+    if (sub === "/config") {
+      const view = () => {
+        const own = isRecord(state.own_settings) ? state.own_settings : {};
+        return {
+          channel_id: id,
+          default_environment_id: own.default_environment_id ?? null,
+          default_model: own.default_model ?? null,
+          channel_session_model: own.channel_session_model ?? null,
+          effort_level: own.effort_level ?? null,
+          memory_enabled: true,
+        };
+      };
+      if (method === "GET") return json(res, view()), true;
+      if (method !== "PATCH" && method !== "PUT") return false;
+      return readBody(req, (raw) => {
+        state.own_settings = applySettings(state.own_settings, decodeJsonBody(req, raw));
+        changed();
+        json(res, { ...view(), config: view() });
+      }), true;
+    }
+
+    // ── 插件 / 例程 / 视图 / 首页分区 ──
+    if (sub === "/plugins") {
+      if (method === "GET") {
+        return json(res, { member_plugin_ids: state.member_plugin_ids ?? [], plugins: [], data: [], items: [] }), true;
+      }
+      if (method !== "POST" && method !== "PUT") return false;
+      return readBody(req, (raw) => {
+        const body = decodeJsonBody(req, raw);
+        const ids = Array.isArray(body.member_plugin_ids) ? body.member_plugin_ids
+          : Array.isArray(body.plugin_ids) ? body.plugin_ids
+          : Array.isArray(body.plugins) ? body.plugins.map((entry) => (typeof entry === "string" ? entry : entry?.id)).filter(Boolean)
+          : [];
+        state.member_plugin_ids = ids.filter((entry) => typeof entry === "string").slice(0, 200);
+        changed();
+        json(res, { member_plugin_ids: state.member_plugin_ids });
+      }), true;
+    }
+    if (sub === "/routines") {
+      if (method === "GET") return json(res, { routines: [], data: [], items: [], next_cursor: null, has_more: false }), true;
+      return method === "POST"
+        ? (readBody(req, () => refuse(res, "routines_disabled", "本地模式不支持项目例程（定时任务）。")), true)
+        : false;
+    }
+    if (sub === "/custom_views") {
+      if (method === "GET") return json(res, { custom_views: [], data: [], items: [] }), true;
+      return method === "POST"
+        ? (readBody(req, () => refuse(res, "custom_views_disabled", "本地模式不支持项目自定义视图。")), true)
+        : false;
+    }
+    if (/^\/custom_views\/[^/]+$/.test(sub)) return resourceGone(res, "custom_view");
+    if (sub === "/home_sections") {
+      // 原版 404 时页面按「没有这个功能」处理，不会报错。
+      return method === "GET"
+        ? resourceGone(res, "home_sections")
+        : method === "PUT" || method === "POST"
+          ? (readBody(req, () => refuse(res, "home_sections_disabled", "本地模式不支持项目首页分区。")), true)
+          : false;
+    }
+
+    // ── 用量 / 余量 / PR / 状态页：本地没有云端数据，明确回「不可用」 ──
+    if (sub === "/headroom") return method === "GET" ? (json(res, {}), true) : false;
+    if (sub === "/usage" || sub === "/files/usage" || sub === "/pull_requests") {
+      // 原版对这三个接口的 404 都有专门分支（unavailable / not_served），比回一个形状不对的 200 安全。
+      return method === "GET" ? (resourceGone(res, sub === "/usage" ? "channel_usage" : sub === "/files/usage" ? "project_files_usage" : "pull_requests"), true) : false;
+    }
+    if (sub === "/protection" || sub === "/status_page/refresh" || sub === "/owner-device-disabled") {
+      return method === "POST" ? (readBody(req, () => json(res, {})), true) : false;
+    }
+    if (sub === "/worker/restart") {
+      return method === "POST"
+        ? (readBody(req, () => refuse(res, "channel_worker_unavailable", "本地模式没有项目 worker 可以重启。")), true)
+        : false;
+    }
+    if (sub === "/remote-control-preapproval") {
+      if (method === "GET") return json(res, { folders: [], paths: [] }), true;
+      return method === "POST" ? (readBody(req, () => json(res, { folders: [], paths: [] })), true) : false;
+    }
+    if (sub.startsWith("/remote-control-preapproval/")) {
+      return method === "POST" ? (readBody(req, () => json(res, { folders: [], paths: [] })), true) : false;
+    }
+    if (sub === "/remote-control-worktree") return method === "POST" ? (readBody(req, () => json(res, {})), true) : false;
+
+    // ── 附件 / 产物 / 卡片动作：本地没有消息，一律 404 ──
+    if (sub === "/attachments") return method === "GET" ? (json(res, emptyPage()), true) : false;
+    if (/^\/attachments\/[^/]+\/content$/.test(sub) || /^\/attached_outputs\/[^/]+$/.test(sub)) return resourceGone(res, "attachment");
+    if (/^\/(decisions|delegations|skill-proposals|setup-proposals|project-proposals|issue-reports)\/[^/]+/.test(sub)) {
+      return (resourceGone(res, "message"), true);
+    }
+
+    // ── 项目文件 ──
+    if (sub.startsWith("/files:")) {
+      const operation = sub.slice("/files:".length);
+      if (!codeFiles) return filesUnavailable(res);
+      if (method !== "POST") return false;
+      return readBody(req, (raw) => {
+        const body = decodeJsonBody(req, raw);
+        if (operation === "list") {
+          const result = codeFiles.list(project, body.path, { recursive: body.recursive === true, limit: body.limit });
+          if (result.error) return refuse(res, result.error, `files:list refused (${result.error})`);
+          return json(res, result);
+        }
+        if (operation === "write") {
+          const result = codeFiles.write(project, body.files);
+          if (result.error) return refuse(res, result.error, `files:write refused (${result.error})`);
+          return json(res, result);
+        }
+        if (operation === "open") {
+          const result = codeFiles.open(project, body.path, { offset: body.range_offset, length: body.range_length });
+          if (result.error === "not_found") return resourceGone(res, "file");
+          if (result.error) return refuse(res, result.error, `files:open refused (${result.error})`);
+          return json(res, result);
+        }
+        if (operation === "mkdir") {
+          const result = codeFiles.mkdir(project, body.path);
+          if (result.error) return refuse(res, result.error, `files:mkdir refused (${result.error})`);
+          return json(res, result);
+        }
+        if (operation === "move") {
+          const result = codeFiles.move(project, body.source_path, body.destination_path);
+          if (result.error === "not_found") return resourceGone(res, "file");
+          if (result.error) return refuse(res, result.error, `files:move refused (${result.error})`);
+          return json(res, result);
+        }
+        if (operation === "delete") {
+          const result = codeFiles.remove(project, body.path, body.recursive === true);
+          if (result.error === "not_found") return resourceGone(res, "file");
+          if (result.error) return refuse(res, result.error, `files:delete refused (${result.error})`);
+          return json(res, result);
+        }
+        if (operation === "beginUpload") {
+          // 直传（预签名上传）本地没有对象存储；页面会退回到 files:write。
+          return (refuse(res, "project_files_direct_upload_disabled", "本地模式不支持直传，请走 files:write。"), true);
+        }
+        return (refuse(res, "unsupported_endpoint", `Unsupported files operation: ${operation}`, 404), true);
+      }), true;
+    }
+
+    return refuse(res, "unsupported_endpoint", `Unsupported channels endpoint: ${sub}`, 404), true;
   }
 
   /**
@@ -933,7 +1512,7 @@ export function createProjectApi({ projects, blobs, account, changed, conversati
    * 文本知识按添加顺序（最早的在前）拼成 documents，指令放在最后。
    */
   function context(projectUuid) {
-    const project = projectUuid ? projects.get(projectUuid) : null;
+    const project = projectUuid ? getProject(projectUuid) : null;
     if (!project) return null;
     const parts = [];
     const docs = [...project.docs].reverse()
@@ -962,5 +1541,16 @@ export function createProjectApi({ projects, blobs, account, changed, conversati
     return { system: parts.length ? `Project: ${project.name}\n\n${parts.join("\n\n")}` : "", blocks };
   }
 
-  return { handle, handleChannels, context, has: (uuid) => projects.has(uuid), remove: deleteProject };
+  return {
+    handle,
+    handleChannels,
+    context,
+    /** 项目 uuid 或 Code 面板的 chan_ id → 内部 uuid（认不出返回 null）。 */
+    resolveId,
+    /** 项目 uuid → Code 面板对外的 chan_ id。 */
+    channelIdOf,
+    get: getProject,
+    has: (uuid) => Boolean(getProject(uuid)),
+    remove: deleteProject,
+  };
 }

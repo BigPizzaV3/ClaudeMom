@@ -579,6 +579,8 @@ const projectApi = createProjectApi({
   projects: PROJECTS,
   // 项目知识的正文和上传的文件放在状态文件旁边，不进状态文件。
   blobs: createBlobStore(STATE_FILE ? path.join(path.dirname(STATE_FILE), "project-files") : null),
+  // Code 面板「项目文件」（files:list / files:write / files:open …）的目录，同样放在状态文件旁边。
+  codeFilesRoot: STATE_FILE ? path.join(path.dirname(STATE_FILE), "project-code-files") : null,
   account: ACCOUNT,
   changed: () => stateStore.flush(),
   conversations: () => [...CONV_STATE.values()],
@@ -1217,7 +1219,7 @@ function convToRest(c, { messages = false } = {}) {
   }
   const live = c.turns?.some((t) => !t.complete);
   const title = c.name && c.name !== "New conversation" ? c.name : "";
-  const project = c.project_uuid ? PROJECTS.get(c.project_uuid) : undefined;
+  const project = c.project_uuid ? projectApi.get(c.project_uuid) : undefined;
   return {
     ...REST_CONV_TEMPLATE,
     // 新版前端会对这些字段直接调用数组/对象操作；录制的 conversations.json 可能为空，
@@ -1623,7 +1625,9 @@ function mockApi(req, res, url) {
   }
   // Code 会话列表（/v1/code/sessions）：支持按 chat_project_id 过滤。
   if (/^\/v1\/code\/sessions$/.test(p) && method === "GET" && url.searchParams.get("chat_project_id")) {
-    const projectId = url.searchParams.get("chat_project_id");
+    // Code 面板传的是 chan_ id；会话里记的是项目 uuid，两种都认。
+    const requested = url.searchParams.get("chat_project_id");
+    const projectId = projectApi.resolveId(requested) ?? requested;
     const limit = Math.min(Math.max(Number(url.searchParams.get("limit")) || 30, 1), 100);
     const cursor = Math.max(Number(url.searchParams.get("cursor")) || 0, 0);
     const rows = [...CONV_STATE.values()]
@@ -1635,7 +1639,7 @@ function mockApi(req, res, url) {
       session_id: c.uuid,
       name: c.name || "New task",
       title: c.name || "New task",
-      chat_project_id: c.project_uuid ?? null,
+      chat_project_id: c.project_uuid ? projectApi.channelIdOf(c.project_uuid) : null,
       project_uuid: c.project_uuid ?? null,
       session_status: c.turns?.some((t) => !t.complete) ? "running" : "idle",
       status: c.turns?.some((t) => !t.complete) ? "running" : "idle",
@@ -1830,8 +1834,10 @@ function mockApi(req, res, url) {
         const targetProjectId = typeof body.project_uuid === "string" && body.project_uuid
           ? body.project_uuid
           : (typeof body.chat_project_id === "string" ? body.chat_project_id : "");
-        if (projectApi.has(targetProjectId)) {
-          conv.project_uuid = targetProjectId;
+        // Code 面板可能传 chan_ id；会话里统一记项目 uuid。
+        const targetProject = targetProjectId ? projectApi.get(targetProjectId) : null;
+        if (targetProject) {
+          conv.project_uuid = targetProject.uuid;
           stateStore.flush();
         }
         if (typeof body.name === "string" && body.name.trim()) {
@@ -1906,8 +1912,9 @@ function mockApi(req, res, url) {
       }
       // 网页版不单独建会话：第一条消息的 create_conversation_params 里带着项目。
       const projectUuid = body.create_conversation_params?.project_uuid;
-      if (conv && !conv.project_uuid && projectApi.has(projectUuid)) {
-        conv.project_uuid = projectUuid;
+      const targetProject = projectUuid ? projectApi.get(projectUuid) : null;
+      if (conv && !conv.project_uuid && targetProject) {
+        conv.project_uuid = targetProject.uuid;
         stateStore.changed();
       }
       const sendEv = (ev, obj) => {
