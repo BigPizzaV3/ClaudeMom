@@ -1,0 +1,30 @@
+{
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "ClaudeMom",
+        "width": 920,
+        "height": 600,
+        "minWidth": 780,
+        "minHeight": 520,
+        "decorations": true
+      }
+    ]
+  },
+  "bundle": {
+    "targets": ["deb"],
+    "createUpdaterArtifacts": false,
+    "category": "Utility",
+    "shortDescription": "Local 3p inference gateway for Claude Desktop",
+    "longDescription": "Connects the official Claude Desktop for Linux in third-party (3p) mode to an Anthropic Messages or OpenAI Responses upstream through a local inference gateway. Requires Node.js 22 or later.",
+    "linux": {
+      "deb": {
+        "recommends": ["nodejs (>= 22)", "xdg-utils"],
+        "files": {
+          "/usr/share/doc/claude-mom/copyright": "../../../LICENSE"
+        }
+      }
+    }
+  }
+}
