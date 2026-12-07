@@ -69,13 +69,13 @@ impl Fixture {
         // 用 schema 1 原来的序列化方式生成日志摘要。
         let gateway_digest = sha256_hex(&serde_json::to_vec_pretty(&entry).unwrap());
         let params = BeginParams {
+            mode: BeginMode::ThreeP { gateway_digest },
             id: uuid::Uuid::new_v4().to_string(),
             owner: self.owner.clone(),
             boot: Proc::open().unwrap().boot,
             binary: Image::fixture(),
             port,
             client_token,
-            gateway_digest,
             upstream_identity: "upstream-a".into(),
             config_hash: "config-a".into(),
         };
@@ -704,4 +704,201 @@ fn canonical_path_resolves_symlinked_home_and_rejects_dangling() {
     symlink(temp.path().join("missing-target"), &dangling).unwrap();
     assert!(canonical_path(&dangling).is_err());
     assert!(canonical_path(Path::new("relative/path")).is_err());
+}
+
+fn one_p_params(f: &Fixture, recorded_dir: PathBuf) -> BeginParams {
+    BeginParams {
+        mode: BeginMode::OneP { recorded_dir },
+        id: uuid::Uuid::new_v4().to_string(),
+        owner: f.owner.clone(),
+        boot: Proc::open().unwrap().boot,
+        binary: Image::fixture(),
+        port: 51516,
+        client_token: uuid::Uuid::new_v4().to_string(),
+        upstream_identity: "upstream-1p".into(),
+        config_hash: "config-1p".into(),
+    }
+}
+
+fn file_sha256(path: &Path) -> String {
+    sha256_hex(&fs::read(path).unwrap())
+}
+
+fn dir_names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<_> = fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn one_p_transaction_roundtrip_leaves_real_profiles_byte_identical() {
+    let f = Fixture::new(false);
+    let one_cfg = f.set.mode.join(CONFIG_FILE);
+    let cookies = f.set.mode.join("Cookies");
+    let cc_switch = f.lib.join("cc-switch.json");
+    fs::write(&cookies, b"SQLite format 3\0official-session-cookies").unwrap();
+    fs::create_dir_all(&f.lib).unwrap();
+    fs::write(&cc_switch, br#"{"provider":"cc-switch","keep":true}"#).unwrap();
+
+    let before_hashes = [
+        file_sha256(&one_cfg),
+        file_sha256(&cookies),
+        file_sha256(&cc_switch),
+    ];
+    let before_mode_entries = dir_names(&f.set.mode);
+    let before_three_p_entries = dir_names(&f.set.three_p);
+    let before_lib_entries = dir_names(&f.lib);
+
+    let lock = f.lock();
+    let recorded_dir = f.root.path().join("recorded/xdg/Claude");
+    let canonical_recorded = canonical_path(&recorded_dir).unwrap();
+
+    let mut tx = lock.begin(one_p_params(&f, recorded_dir.clone())).unwrap();
+    assert_eq!(tx.mode, Mode::OneP);
+    assert_eq!(tx.phase, Phase::Applying);
+    assert_eq!(
+        tx.recorded_dir.as_deref(),
+        Some(canonical_recorded.as_path())
+    );
+    assert_eq!(tx.data_dir(), canonical_recorded.as_path());
+    assert!(tx.gateway_digest.is_empty());
+
+    let jpath = journal_path(&f.set).unwrap();
+    let raw_journal = read_json(&jpath);
+    assert_eq!(raw_journal["schema"], json!(SCHEMA_V2));
+    assert_eq!(raw_journal["mode"], json!("one_p"));
+    assert_eq!(raw_journal["recorded_dir"], json!(canonical_recorded));
+
+    let inspected = inspect(&f.set).unwrap().expect("1p journal readable");
+    assert_eq!(inspected.mode, Mode::OneP);
+    assert_eq!(inspected.data_dir(), canonical_recorded.as_path());
+
+    // 1p 事务不得允许重复开启或执行 3p apply。
+    assert!(
+        lock.begin(one_p_params(&f, f.root.path().join("recorded2/Claude")))
+            .is_err()
+    );
+    let (_, entry) = f.params_and_entry();
+    assert!(lock.apply(&tx, &entry).is_err());
+
+    // verify_gateway 要求 recorded_dir 存在且为真实目录（非软链）。
+    assert!(lock.verify_gateway(&tx).is_err());
+    let link_target = f.root.path().join("link-target");
+    fs::create_dir_all(&link_target).unwrap();
+    fs::create_dir_all(recorded_dir.parent().unwrap()).unwrap();
+    symlink(&link_target, &recorded_dir).unwrap();
+    assert!(lock.verify_gateway(&tx).is_err());
+    fs::remove_file(&recorded_dir).unwrap();
+
+    fs::create_dir_all(&recorded_dir).unwrap();
+    let recorded_chat = recorded_dir.join("chats.json");
+    fs::write(&recorded_chat, br#"{"messages":["hi"]}"#).unwrap();
+    lock.verify_gateway(&tx).unwrap();
+
+    let proc = Proc::open()
+        .unwrap()
+        .process(std::process::id())
+        .unwrap()
+        .unwrap();
+    lock.mark_active(&mut tx, proc).unwrap();
+    assert_eq!(tx.phase, Phase::Active);
+    assert_eq!(read_json(&jpath)["schema"], json!(SCHEMA_V2));
+    lock.verify_gateway(&tx).unwrap();
+
+    assert_eq!(lock.restore(&mut tx).unwrap(), None);
+    assert_eq!(tx.phase, Phase::Restoring);
+    assert_eq!(lock.restore(&mut tx).unwrap(), None);
+    lock.finish(&tx).unwrap();
+    assert!(inspect(&f.set).unwrap().is_none());
+
+    // 原生 Claude / Claude-3p 全部文件字节零改动、无新增备份，1p 聊天数据完整保留。
+    assert_eq!(
+        [
+            file_sha256(&one_cfg),
+            file_sha256(&cookies),
+            file_sha256(&cc_switch),
+        ],
+        before_hashes
+    );
+    assert_eq!(dir_names(&f.set.mode), before_mode_entries);
+    assert_eq!(dir_names(&f.set.three_p), before_three_p_entries);
+    assert_eq!(dir_names(&f.lib), before_lib_entries);
+    assert_eq!(fs::read(&recorded_chat).unwrap(), br#"{"messages":["hi"]}"#);
+
+    // begin(OneP) 拒绝与原生目录重叠、软链、文件或相对路径。
+    let link_to_mode = f.root.path().join("mode-link");
+    symlink(&f.set.mode, &link_to_mode).unwrap();
+    let link_to_other = f.root.path().join("other-link");
+    symlink(&link_target, &link_to_other).unwrap();
+    let regular_file = f.root.path().join("not-a-dir");
+    fs::write(&regular_file, b"file").unwrap();
+    for bad_dir in [
+        f.set.mode.clone(),
+        f.set.three_p.clone(),
+        f.set.mode.join("nested"),
+        f.set.three_p.join("nested"),
+        f.root.path().to_path_buf(),
+        link_to_mode,
+        link_to_other,
+        regular_file,
+        PathBuf::from("relative/recorded"),
+    ] {
+        assert!(
+            lock.begin(one_p_params(&f, bad_dir.clone())).is_err(),
+            "should reject {}",
+            bad_dir.display()
+        );
+    }
+
+    // 校验 schema 1 / schema 2 兼容性规则：
+    // 1. v1 日志写 mode: one_p 必须被拒绝。
+    let mut bad_v1 = raw_journal.clone();
+    bad_v1["schema"] = json!(SCHEMA);
+    fs::write(&jpath, serde_json::to_vec_pretty(&bad_v1).unwrap()).unwrap();
+    assert!(inspect(&f.set).is_err());
+
+    // 2. v2 日志 mode: one_p 缺少 recorded_dir 或为相对路径必须被拒绝。
+    let mut missing_dir = raw_journal.clone();
+    missing_dir.as_object_mut().unwrap().remove("recorded_dir");
+    fs::write(&jpath, serde_json::to_vec_pretty(&missing_dir).unwrap()).unwrap();
+    assert!(inspect(&f.set).is_err());
+
+    let mut rel_dir = raw_journal.clone();
+    rel_dir["recorded_dir"] = json!("relative/recorded");
+    fs::write(&jpath, serde_json::to_vec_pretty(&rel_dir).unwrap()).unwrap();
+    assert!(inspect(&f.set).is_err());
+    for traversal in [
+        format!("{}/other/../Claude", f.set.mode.parent().unwrap().display()),
+        format!("{}/./recorded", f.owner.display()),
+    ] {
+        let mut bad_dir = read_json(&jpath);
+        bad_dir["recorded_dir"] = json!(traversal);
+        fs::write(&jpath, serde_json::to_vec_pretty(&bad_dir).unwrap()).unwrap();
+        assert!(inspect(&f.set).is_err(), "must reject {traversal}");
+    }
+    fs::remove_file(&jpath).unwrap();
+
+    // 3. 3p 事务仍写 schema 1，且兼容不带 mode/recorded_dir 的旧 v1 日志与 schema 2 3p 日志。
+    let (params_3p, _) = f.params_and_entry();
+    let mut tx_3p = lock.begin(params_3p).unwrap();
+    assert_eq!(tx_3p.mode, Mode::ThreeP);
+    assert_eq!(tx_3p.data_dir(), canonical_path(&f.set.three_p).unwrap());
+    let mut v1_3p = read_json(&jpath);
+    assert_eq!(v1_3p["schema"], json!(SCHEMA));
+    assert!(v1_3p.get("recorded_dir").is_none());
+
+    v1_3p.as_object_mut().unwrap().remove("mode");
+    fs::write(&jpath, serde_json::to_vec_pretty(&v1_3p).unwrap()).unwrap();
+    assert_eq!(inspect(&f.set).unwrap().unwrap().mode, Mode::ThreeP);
+
+    v1_3p["schema"] = json!(SCHEMA_V2);
+    v1_3p["mode"] = json!("three_p");
+    fs::write(&jpath, serde_json::to_vec_pretty(&v1_3p).unwrap()).unwrap();
+    assert_eq!(inspect(&f.set).unwrap().unwrap().mode, Mode::ThreeP);
+
+    lock.restore(&mut tx_3p).unwrap();
+    lock.finish(&tx_3p).unwrap();
 }

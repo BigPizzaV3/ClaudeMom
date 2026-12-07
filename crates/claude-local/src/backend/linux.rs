@@ -1,10 +1,14 @@
-//! Linux 3p 宿主生命周期：无全局 PROFILE 锁，按 OPERATION → ProfileLock → ProxyLease 顺序获取。
+//! Linux 3p / 1p 宿主生命周期：无全局 PROFILE 锁，按 OPERATION → ProfileLock → ProxyLease 顺序获取。
+
+pub(super) mod nss;
 
 use super::{BackendLaunch, ClaudeLocalResult, OperationGuard, PlatformStatus, ProfileSet};
 use crate::capabilities;
 use crate::host::{Upstream, host};
 use crate::platform::linux::{self, FileLock, Image, Install, Proc, Process};
-use crate::profile_transaction::{self, BeginParams, Phase, ProfileLock, Transaction};
+use crate::profile_transaction::{
+    self, BeginMode, BeginParams, Mode, Phase, ProfileLock, Transaction,
+};
 use crate::settings::ClaudeLocalSettings;
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
@@ -21,21 +25,42 @@ use uuid::Uuid;
 
 const LEASE_FILE: &str = "proxy-lease.json";
 
-/// Linux 3p 启动本地网关时传递给共享 `start_backend` 的平台上下文。
+/// Linux 1p 完整模式启动代理时传递给共享 `start_backend` 的附加路径。
+pub(super) struct FullModeLaunch {
+    pub(super) resources_dir: PathBuf,
+    pub(super) xdg_config_home: PathBuf,
+}
+
+/// Linux 启动本地代理时传递给共享 `start_backend` 的平台上下文。
 pub(super) struct GatewayLaunch {
     pub(super) lease: ProxyLease,
     pub(super) client_token: String,
+    pub(super) full_mode: Option<FullModeLaunch>,
 }
 
-struct GatewayStart {
+struct ProxyStart {
     port: Option<u16>,
     client_token: String,
     config_hash: String,
+    full_mode: Option<FullModeLaunch>,
 }
 
 struct LaunchDirs {
     home: PathBuf,
     xdg_config_home: PathBuf,
+}
+
+struct OnePSpawn<'a> {
+    root: &'a Path,
+    config: &'a ClaudeLocalSettings,
+    node_ca_bundle: &'a Path,
+    merged_ca_bundle: &'a Path,
+}
+
+#[derive(Debug)]
+pub(super) enum StopOutcome {
+    OneP,
+    ThreeP(Option<PathBuf>),
 }
 
 #[derive(Clone, Copy)]
@@ -96,10 +121,63 @@ fn save_config_with(
     update: impl FnOnce(&ClaudeLocalSettings) -> Result<ClaudeLocalSettings>,
 ) -> Result<()> {
     let latest = host_impl.load_config()?;
-    let mut config = update(&latest)?;
+    let config = update(&latest)?;
     capabilities::validate_linux_changes(&latest, &config)?;
-    super::validate_model(&mut config)?;
+    let config = super::validate_config(config)?;
     host_impl.save_config(&config)
+}
+
+/// 持 `ProfileLock` 期间的 1p 目录预检：先校验所有层级非软链且与原生 Profile 严格不相交，再建 `0700` 目录。
+fn prepare_recorded_dir(profiles: &ProfileSet, root: &Path) -> Result<PathBuf> {
+    let recorded = root.join("recorded");
+    let xdg = recorded.join("xdg");
+    let profile = xdg.join("Claude");
+    for dir in [&recorded, &xdg, &profile] {
+        profile_transaction::ensure_opt_dir(dir)?;
+    }
+    let resolved = profile_transaction::canonical_path(&profile)?;
+    let mode_dir = profile_transaction::canonical_path(&profiles.mode)?;
+    let three_p_dir = profile_transaction::canonical_path(&profiles.three_p)?;
+    profile_transaction::check_recorded_dir(&resolved, &mode_dir, &three_p_dir)?;
+    for dir in [root, &recorded, &xdg, &profile] {
+        super::private_dir(dir)?;
+    }
+    Ok(resolved)
+}
+
+/// 同步 1p 隔离配置里的界面语言：开启汉化时写入 `"locale": "zh-Hans"`，
+/// 关闭时仅当当前值为 `"zh-Hans"` 才移除，保留其他所有配置键。
+fn sync_recorded_locale(recorded_dir: &Path, localization: bool) -> Result<()> {
+    let path = recorded_dir.join("config.json");
+    ensure!(
+        !fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()),
+        "路径不能是符号链接：{}",
+        path.display()
+    );
+    let mut obj: Map<String, Value> = match fs::read(&path) {
+        Ok(bytes) if bytes.iter().all(u8::is_ascii_whitespace) => Map::new(),
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .with_context(|| format!("配置文件 JSON 对象无效：{}", path.display()))?,
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            if !localization {
+                return Ok(());
+            }
+            Map::new()
+        }
+        Err(err) => return Err(err).with_context(|| format!("读取失败：{}", path.display())),
+    };
+    let is_zh = obj.get("locale").and_then(Value::as_str) == Some("zh-Hans");
+    if localization == is_zh {
+        return Ok(());
+    }
+    if localization {
+        obj.insert("locale".into(), Value::String("zh-Hans".into()));
+    } else {
+        obj.remove("locale");
+    }
+    let mut bytes = serde_json::to_vec_pretty(&Value::Object(obj))?;
+    bytes.push(b'\n');
+    crate::fsutil::atomic_write(&path, &bytes)
 }
 
 pub(super) fn inspect_status(root: &Path) -> Result<PlatformStatus> {
@@ -145,6 +223,14 @@ fn inspect_profile(profiles: &ProfileSet, root: &Path) -> Result<PlatformStatus>
         status.warning = status.warning.or(install_error);
     }
 
+    let ca_trust = nss::ca_trust_state(&super::ca_pem_path(root));
+    status.ready = super::ca_ready(root);
+    status.trusted = status.ready && ca_trust.trusted;
+    status.revocable = ca_trust.revocable;
+    status.templates = super::template_versions();
+    status.one_p_block_reason =
+        (!nss::certutil_available()).then(|| nss::MISSING_CERTUTIL_HINT.into());
+
     let proc_view = Proc::open()?;
     let current_binary = install.as_ref().ok().map(|found| &found.binary);
     let processes = desktop_procs(&proc_view, current_binary, tx.as_ref())?;
@@ -189,10 +275,13 @@ fn attached(proc_view: &Proc, tx: &Transaction, procs: &[Process]) -> Result<Opt
         return Ok(None);
     }
     let marker = tx.marker();
-    let gateway_flag = super::gateway_flag(tx.port);
+    let transport_flag = match tx.mode {
+        Mode::ThreeP => super::gateway_flag(tx.port),
+        Mode::OneP => super::proxy_flag(tx.port),
+    };
     let mut matches = procs.iter().filter(|process| {
         process.has_arg(&marker)
-            && process.has_arg(&gateway_flag)
+            && process.has_arg(&transport_flag)
             && process.is_launch_image(&tx.binary)
             && tx
                 .process
@@ -209,7 +298,7 @@ fn wait_for_desktop(proc_view: &Proc, tx: &Transaction, child: &mut Child) -> Re
     loop {
         let candidates = desktop_procs(proc_view, None, Some(tx))?;
         if let Some(desktop) = attached(proc_view, tx, &candidates)? {
-            desktop.validate_user_data_dir(tx.user_data_dir())?;
+            desktop.validate_user_data_dir(tx.data_dir(), tx.mode == Mode::OneP)?;
             return Ok(desktop);
         }
         if let Some(exit) = child.try_wait()? {
@@ -220,25 +309,23 @@ fn wait_for_desktop(proc_view: &Proc, tx: &Transaction, child: &mut Child) -> Re
     }
 }
 
-fn launch_directories(profiles: &ProfileSet, upstream: &Upstream) -> Result<LaunchDirs> {
+fn resolve_launch_dirs(
+    xdg_config_home: &Path,
+    profile_dir: &Path,
+    upstream: &Upstream,
+) -> Result<LaunchDirs> {
     let base = crate::user_dirs::BaseDirs::new().context("无法定位用户目录")?;
     let home = profile_transaction::canonical_path(base.home_dir())?;
-    let xdg_config_home =
-        profile_transaction::canonical_path(profiles.mode.parent().context("Profile 缺少父目录")?)?;
-    let three_p_profile = profile_transaction::canonical_path(&profiles.three_p)?;
-
-    let mut derived = profile_transaction::canonical_path(&profiles.data)?.into_os_string();
-    derived.push("-3p");
-    ensure!(
-        profile_transaction::canonical_path(Path::new(&derived))? == three_p_profile,
-        "3p Profile 路径不一致"
-    );
+    let xdg_config_home = profile_transaction::canonical_path(xdg_config_home)?;
+    let xdg_data_home = profile_transaction::canonical_path(base.data_dir())?;
+    let profile = profile_transaction::canonical_path(profile_dir)?;
 
     for (key, value) in &upstream.extra_env {
         let expected = match key.as_str() {
             "HOME" => &home,
             "XDG_CONFIG_HOME" => &xdg_config_home,
-            "CLAUDE_USER_DATA_DIR" => &three_p_profile,
+            "XDG_DATA_HOME" => &xdg_data_home,
+            "CLAUDE_USER_DATA_DIR" => &profile,
             _ => continue,
         };
         let ok =
@@ -252,25 +339,75 @@ fn launch_directories(profiles: &ProfileSet, upstream: &Upstream) -> Result<Laun
     })
 }
 
+fn launch_directories(profiles: &ProfileSet, upstream: &Upstream) -> Result<LaunchDirs> {
+    let xdg = profiles.mode.parent().context("Profile 缺少父目录")?;
+    let three_p = profile_transaction::canonical_path(&profiles.three_p)?;
+    let mut derived = profile_transaction::canonical_path(&profiles.data)?.into_os_string();
+    derived.push("-3p");
+    ensure!(
+        profile_transaction::canonical_path(Path::new(&derived))? == three_p,
+        "3p Profile 路径不一致"
+    );
+    resolve_launch_dirs(xdg, &three_p, upstream)
+}
+
 fn spawn_desktop(
     install: &Install,
     upstream: &Upstream,
     tx: &Transaction,
     dirs: &LaunchDirs,
+    one_p: Option<OnePSpawn<'_>>,
 ) -> Result<Child> {
     let mut cmd = Command::new(&install.launcher);
+    cmd.envs(upstream.extra_env.iter().map(|(k, v)| (k, v)));
     super::strip_inherited_proxy(&mut cmd);
     super::scrub_desktop_env(&mut cmd);
     if let Some(window) = upstream.default_window {
         cmd.env("CLAUDE_CODE_MAX_CONTEXT_TOKENS", window.to_string());
     }
-    cmd.envs(upstream.extra_env.iter().map(|(k, v)| (k, v)));
     cmd.env("HOME", &dirs.home)
         .env("XDG_CONFIG_HOME", &dirs.xdg_config_home);
+    match std::env::var_os("XDG_DATA_HOME") {
+        Some(value) => {
+            cmd.env("XDG_DATA_HOME", value);
+        }
+        None => {
+            cmd.env_remove("XDG_DATA_HOME");
+        }
+    }
+
+    if let Some(one_p) = one_p {
+        // 仅重定向 XDG_CONFIG_HOME 到私有 1p 目录，保留真实 HOME 与 XDG_DATA_HOME（供 NSS / D-Bus / keyring 使用）。
+        super::apply_code_dir(
+            &mut cmd,
+            one_p.root,
+            super::code_share_home(one_p.config),
+            &dirs.home.join(".claude"),
+        )?;
+        cmd.env("SSL_CERT_FILE", one_p.merged_ca_bundle)
+            .env("NODE_EXTRA_CA_CERTS", one_p.node_ca_bundle)
+            .env(
+                "ANTHROPIC_BASE_URL",
+                format!("http://127.0.0.1:{}", tx.port),
+            )
+            .env("ANTHROPIC_API_KEY", &tx.client_token)
+            .env("ANTHROPIC_AUTH_TOKEN", &tx.client_token)
+            .env("NO_PROXY", "localhost,127.0.0.1")
+            .env("no_proxy", "localhost,127.0.0.1")
+            .args(super::local_launch_args(
+                one_p.root,
+                tx.port,
+                one_p.config.localization,
+            ));
+    } else {
+        // 与界面“本机版（3p）固定使用 ~/.claude”和会话同步目标一致，清除继承或注入的 CLAUDE_CONFIG_DIR。
+        cmd.env_remove("CLAUDE_CONFIG_DIR");
+        cmd.arg(super::gateway_flag(tx.port));
+    }
 
     let mut user_data_arg = std::ffi::OsString::from("--user-data-dir=");
-    user_data_arg.push(tx.user_data_dir());
-    cmd.args([super::gateway_flag(tx.port), tx.marker()])
+    user_data_arg.push(tx.data_dir());
+    cmd.arg(tx.marker())
         .arg(user_data_arg)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -303,16 +440,24 @@ fn resume_upstream(
         upstream_identity(&upstream) == tx.upstream_identity,
         "上游已变更"
     );
-    launch_directories(profiles, &upstream)?;
+    match tx.mode {
+        Mode::ThreeP => {
+            launch_directories(profiles, &upstream)?;
+        }
+        Mode::OneP => {
+            let xdg = tx.data_dir().parent().context("1p 数据目录缺少父目录")?;
+            resolve_launch_dirs(xdg, tx.data_dir(), &upstream)?;
+        }
+    }
     Ok(upstream)
 }
 
-fn start_gateway(
+fn start_proxy(
     op: &OperationGuard,
     root: &Path,
     config: &ClaudeLocalSettings,
     upstream: &Upstream,
-    gateway: GatewayStart,
+    proxy: ProxyStart,
     existing_lease: Option<ProxyLease>,
 ) -> Result<u16> {
     let node = super::node_runtime().context("未找到支持 fetch 和 WebSocket 的 Node.js")?;
@@ -322,14 +467,19 @@ fn start_gateway(
         None => ProxyLease::try_acquire(root)?.context("本地网关正由另一管理器使用")?,
     };
     lease.reap()?;
-    super::install_gateway_assets(root)?;
+    if proxy.full_mode.is_some() {
+        super::install_assets(root)?;
+    } else {
+        super::install_gateway_assets(root)?;
+    }
 
     let launch = BackendLaunch {
-        port: gateway.port,
-        start_hash: gateway.config_hash,
+        port: proxy.port,
+        start_hash: proxy.config_hash,
         platform: GatewayLaunch {
             lease,
-            client_token: gateway.client_token,
+            client_token: proxy.client_token,
+            full_mode: proxy.full_mode,
         },
     };
     super::start_backend(op, root, &node, config, upstream, launch)
@@ -360,13 +510,23 @@ fn watch_desktop(fd: OwnedFd, tx_id: String, root: PathBuf) {
     });
 }
 
+enum LaunchPrep {
+    ThreeP(String),
+    OneP {
+        recorded_dir: PathBuf,
+        node_ca_bundle: PathBuf,
+        merged_ca_bundle: PathBuf,
+        sync_summary: String,
+    },
+}
+
 fn start(
     op: &OperationGuard,
     lock: &ProfileLock,
     profiles: &ProfileSet,
     root: &Path,
     config: &ClaudeLocalSettings,
-) -> Result<()> {
+) -> Result<String> {
     let install = linux::discover()?;
     linux::version(&install.resources.join("app.asar"))?;
     let proc_view = Proc::open()?;
@@ -376,33 +536,91 @@ fn start(
         "请先退出 Claude Desktop"
     );
 
-    lock.preflight()?;
-    let upstream = prepare_upstream(host().as_ref(), config)?;
-    let dirs = launch_directories(profiles, &upstream)?;
+    let (upstream, dirs, full_mode, prep) = if config.three_p_mode {
+        lock.preflight()?;
+        let upstream = prepare_upstream(host().as_ref(), config)?;
+        let dirs = launch_directories(profiles, &upstream)?;
+        let summary = if config.session_sync && root.join("recorded/xdg/Claude").is_dir() {
+            let recorded = prepare_recorded_dir(profiles, root)?;
+            super::full_mode::run_launch_session_sync(root, config, &profiles.three_p, &recorded)
+        } else {
+            String::new()
+        };
+        (upstream, dirs, None, LaunchPrep::ThreeP(summary))
+    } else {
+        ensure!(lock.read()?.is_none(), "存在未恢复的 Profile 事务");
+        ensure!(nss::certutil_available(), "{}", nss::MISSING_CERTUTIL_HINT);
+        let ca_pem = super::ca_pem_path(root);
+        ensure!(
+            super::ca_ready(root) && nss::ca_trusted(&ca_pem),
+            "请先点「信任证书」，再启动 Claude。"
+        );
+        let upstream = prepare_upstream(host().as_ref(), config)?;
+        let recorded_dir = prepare_recorded_dir(profiles, root)?;
+        let xdg = recorded_dir
+            .parent()
+            .context("1p 数据目录缺少父目录")?
+            .to_path_buf();
+        let dirs = resolve_launch_dirs(&xdg, &recorded_dir, &upstream)?;
+        sync_recorded_locale(&recorded_dir, config.localization)?;
+        let (merged_ca_bundle, node_ca_bundle) =
+            nss::desktop_ca_bundles(root, &ca_pem, &upstream.extra_env)?;
+        super::sync_model_compact_windows(root, config, &upstream);
+        let sync_summary =
+            super::run_launch_session_hooks(root, config, &profiles.three_p, &recorded_dir);
+        let full_mode = Some(FullModeLaunch {
+            resources_dir: install.resources.clone(),
+            xdg_config_home: xdg,
+        });
+        (
+            upstream,
+            dirs,
+            full_mode,
+            LaunchPrep::OneP {
+                recorded_dir,
+                node_ca_bundle,
+                merged_ca_bundle,
+                sync_summary,
+            },
+        )
+    };
 
     let tx_id = Uuid::new_v4().to_string();
     let client_token = Uuid::new_v4().to_string();
     let config_hash =
         super::config_hash_for_resources(config, Some(&install.resources), Some(&upstream));
-    let gateway = GatewayStart {
+    let proxy = ProxyStart {
         port: None,
         client_token: client_token.clone(),
         config_hash: config_hash.clone(),
+        full_mode,
     };
-    let port = start_gateway(op, root, config, &upstream, gateway, None)?;
+    let port = start_proxy(op, root, config, &upstream, proxy, None)?;
 
-    let entry = profile_transaction::gateway_entry_for_client(
-        super::gateway_config_entry(port, &upstream),
-        &client_token,
-    )?;
+    let (begin_mode, gateway_entry) = match &prep {
+        LaunchPrep::ThreeP(_) => {
+            let entry = profile_transaction::gateway_entry_for_client(
+                super::gateway_config_entry(port, &upstream),
+                &client_token,
+            )?;
+            let gateway_digest = profile_transaction::gateway_entry_digest(&entry)?;
+            (BeginMode::ThreeP { gateway_digest }, Some(entry))
+        }
+        LaunchPrep::OneP { recorded_dir, .. } => (
+            BeginMode::OneP {
+                recorded_dir: recorded_dir.clone(),
+            },
+            None,
+        ),
+    };
     let params = BeginParams {
+        mode: begin_mode,
         id: tx_id,
         owner: root.to_owned(),
         boot: proc_view.boot.clone(),
         binary: install.binary.clone(),
         port,
         client_token,
-        gateway_digest: profile_transaction::gateway_entry_digest(&entry)?,
         upstream_identity: upstream_identity(&upstream),
         config_hash,
     };
@@ -415,8 +633,23 @@ fn start(
             proc_view.desktops(&install.binary)?.is_empty(),
             "Claude Desktop 已打开"
         );
-        lock.apply(&tx, &entry)?;
-        let mut child = spawn_desktop(&install, &upstream, &tx, &dirs)?;
+        if let Some(entry) = &gateway_entry {
+            lock.apply(&tx, entry)?;
+        }
+        let one_p = match &prep {
+            LaunchPrep::ThreeP(_) => None,
+            LaunchPrep::OneP {
+                node_ca_bundle,
+                merged_ca_bundle,
+                ..
+            } => Some(OnePSpawn {
+                root,
+                config,
+                node_ca_bundle,
+                merged_ca_bundle,
+            }),
+        };
+        let mut child = spawn_desktop(&install, &upstream, &tx, &dirs, one_p)?;
         let desktop = wait_for_desktop(&proc_view, &tx, &mut child)
             .inspect_err(|_| drop(super::terminate_child(&mut child, Duration::ZERO)))?;
         std::thread::spawn(move || child.wait());
@@ -438,7 +671,42 @@ fn start(
         )
         .with_context(|| format!("{err:#}。清理未完成"))?;
         Err(err)
+    })?;
+
+    Ok(match prep {
+        LaunchPrep::ThreeP(summary) => format!("{summary}已用 Linux 3p 模式启动 Claude Desktop。"),
+        LaunchPrep::OneP { sync_summary, .. } => {
+            format!("{sync_summary}已用 Linux 录制版（1p 模式）启动 Claude Desktop。")
+        }
     })
+}
+
+fn prepare_one_p_assets(root: &Path, config: &ClaudeLocalSettings) -> Result<String> {
+    super::private_dir(root)?;
+    if !config.three_p_mode {
+        super::install_assets(root)?;
+    }
+    super::prepare_ca(root)?;
+    Ok("Claude 本地兼容资源与证书已准备，原版应用未修改。".into())
+}
+
+fn sync_one_p_sessions(
+    profiles: &ProfileSet,
+    root: &Path,
+    config: &ClaudeLocalSettings,
+) -> Result<String> {
+    let lock = ProfileLock::acquire(profiles)?;
+    ensure!(
+        lock.read()?.is_none(),
+        "请先停止本地服务并完全退出 Claude 再同步会话"
+    );
+    let proc_view = Proc::open()?;
+    let install = linux::discover().context("无法确认 Claude Desktop 是否已退出，已停止同步")?;
+    let processes = proc_view.desktops(&install.binary)?;
+    ensure!(processes.is_empty(), "请先完全退出 Claude 再同步会话");
+    let recorded_dir = prepare_recorded_dir(profiles, root)?;
+    let report = super::run_session_sync(root, config, &profiles.three_p, &recorded_dir)?;
+    Ok(super::format_session_sync_report(&report))
 }
 
 fn settle(
@@ -447,16 +715,35 @@ fn settle(
     root: &Path,
     stop_mode: DesktopStop,
     lease: SettleLease,
-) -> Result<Option<PathBuf>> {
+) -> Result<StopOutcome> {
     let Some(mut tx) = lock.read()? else {
-        return stop_or_reap(op, root, lease).map(|()| None);
+        return stop_or_reap(op, root, lease).map(|()| StopOutcome::ThreeP(None));
     };
     ensure!(tx.owner == root, "此 Profile 事务由另一个管理器创建");
+    let mode = tx.mode;
     lock.mark_restoring(&mut tx)?;
 
     let proc_view = Proc::open()?;
     let current_binary = linux::discover().ok().map(|install| install.binary);
-    let mut remaining = desktop_procs(&proc_view, current_binary.as_ref(), Some(&tx))?;
+    let remaining_processes = |tx: &Transaction| {
+        if tx.mode == Mode::ThreeP {
+            return desktop_procs(&proc_view, current_binary.as_ref(), Some(tx));
+        }
+        let marker = tx.marker();
+        proc_view.matching_processes(|process| {
+            process.has_arg(&marker)
+                || tx
+                    .process
+                    .as_ref()
+                    .is_some_and(|orig| orig.same_identity(process))
+                || process.user_data_dir().is_some_and(|path| {
+                    path == tx.data_dir()
+                        || (path.is_absolute()
+                            && path.canonicalize().is_ok_and(|p| p == tx.data_dir()))
+                })
+        })
+    };
+    let mut remaining = remaining_processes(&tx)?;
     let mut should_drain = matches!(stop_mode, DesktopStop::AlreadyExited);
 
     if matches!(stop_mode, DesktopStop::TerminateIfRunning)
@@ -465,21 +752,24 @@ fn settle(
     {
         linux::signal(&fd, libc::SIGTERM)?;
         ensure!(linux::exited(&fd, 10_000)?, "Claude Desktop 仍在退出");
-        remaining = desktop_procs(&proc_view, current_binary.as_ref(), Some(&tx))?;
+        remaining = remaining_processes(&tx)?;
         should_drain = true;
     }
 
     let drain_deadline = Instant::now() + Duration::from_millis(1500);
     while should_drain && !remaining.is_empty() && Instant::now() < drain_deadline {
         std::thread::sleep(Duration::from_millis(50));
-        remaining = desktop_procs(&proc_view, current_binary.as_ref(), Some(&tx))?;
+        remaining = remaining_processes(&tx)?;
     }
     ensure!(remaining.is_empty(), "Claude Desktop 仍在使用 Profile");
 
     let archived = lock.restore(&mut tx)?;
     stop_or_reap(op, root, lease)?;
     lock.finish(&tx)?;
-    Ok(archived)
+    Ok(match mode {
+        Mode::OneP => StopOutcome::OneP,
+        Mode::ThreeP => StopOutcome::ThreeP(archived),
+    })
 }
 
 fn stop_or_reap(_op: &OperationGuard, root: &Path, lease: SettleLease) -> Result<()> {
@@ -493,7 +783,7 @@ fn stop_or_reap(_op: &OperationGuard, root: &Path, lease: SettleLease) -> Result
     }
 }
 
-pub(super) fn stop_locked(op: &OperationGuard) -> Result<Option<PathBuf>> {
+pub(super) fn stop_locked(op: &OperationGuard) -> Result<StopOutcome> {
     let lock = ProfileLock::acquire(&main_profile()?)?;
     let root = profile_transaction::canonical_path(&super::root_dir())?;
     let lease = acquire_settle_lease(&root)?;
@@ -561,30 +851,67 @@ pub(super) fn resume_locked(op: &OperationGuard) -> Result<Option<u16>> {
             return settle(op, &lock, &root, DesktopStop::TerminateIfRunning, lease).map(|_| None);
         }
 
-        capabilities::validate_linux_config(&config)?;
-        desktop.validate_user_data_dir(tx.user_data_dir())?;
+        // 重连始终遵循正在运行的事务模式，即使离线切换了 three_p_mode 也绝不混用代理形态。
+        let mut effective_config = config.clone();
+        effective_config.three_p_mode = tx.mode == Mode::ThreeP;
+        capabilities::validate_linux_config(&effective_config)?;
+        desktop.validate_user_data_dir(tx.data_dir(), tx.mode == Mode::OneP)?;
         linux::signal(&fd, 0)?;
         lock.verify_gateway(&tx)?;
-        let upstream = resume_upstream(host().as_ref(), &profiles, &config, &tx)?;
+        let upstream = resume_upstream(host().as_ref(), &profiles, &effective_config, &tx)?;
         if tx.phase == Phase::Active
             && super::runtime_status().is_some_and(|runtime| runtime.0 == tx.port)
         {
             return Ok(None);
         }
 
-        let resources = linux::discover().ok().map(|install| install.resources);
-        let config_hash =
-            super::config_hash_for_resources(&config, resources.as_deref(), Some(&upstream));
-        let gateway = GatewayStart {
+        let (resources, full_mode) = match tx.mode {
+            Mode::ThreeP => (
+                linux::discover().ok().map(|install| install.resources),
+                None,
+            ),
+            Mode::OneP => {
+                let install = linux::discover().context("恢复 1p 会话时未找到 Claude Desktop")?;
+                linux::version(&install.resources.join("app.asar"))?;
+                ensure!(super::ca_ready(&root), "本地证书缺失，无法恢复 1p 本地服务");
+                let xdg_config_home = tx
+                    .data_dir()
+                    .parent()
+                    .context("1p 数据目录缺少父目录")?
+                    .to_path_buf();
+                super::sync_model_compact_windows(&root, &effective_config, &upstream);
+                (
+                    Some(install.resources.clone()),
+                    Some(FullModeLaunch {
+                        resources_dir: install.resources,
+                        xdg_config_home,
+                    }),
+                )
+            }
+        };
+        let config_hash = super::config_hash_for_resources(
+            &effective_config,
+            resources.as_deref(),
+            Some(&upstream),
+        );
+        let proxy = ProxyStart {
             port: Some(tx.port),
             client_token: tx.client_token.clone(),
             config_hash,
+            full_mode,
         };
         let existing_lease = match lease {
             SettleLease::Acquired(held) => Some(held),
             _ => None,
         };
-        let port = start_gateway(op, &root, &config, &upstream, gateway, existing_lease)?;
+        let port = start_proxy(
+            op,
+            &root,
+            &effective_config,
+            &upstream,
+            proxy,
+            existing_lease,
+        )?;
         if tx.phase == Phase::Applying {
             lock.mark_active(&mut tx, desktop)
                 .inspect_err(|_| drop(super::stop_proxy()))?;
@@ -601,23 +928,35 @@ pub(super) fn perform_locked(
     action: &str,
 ) -> Result<(ClaudeLocalResult, crate::ClaudeLocalCapabilities)> {
     ensure!(!super::PREPARING_EXIT.load(Ordering::SeqCst), "正在退出");
+    let root = profile_transaction::canonical_path(&super::root_dir())?;
     let message = match action {
         "launch" => {
             let config = host().load_config()?;
             capabilities::check_linux_action(action, Some(&config))?;
-            let root = profile_transaction::canonical_path(&super::root_dir())?;
             let profiles = main_profile()?;
             let lock = ProfileLock::acquire(&profiles)?;
-            start(op, &lock, &profiles, &root, &config)?;
-            "已用 Linux 3p 模式启动 Claude Desktop。".into()
+            start(op, &lock, &profiles, &root, &config)?
         }
         "stop" => match stop_locked(op)? {
-            None => "Claude 本地服务已停止，Profile 已恢复。".into(),
-            Some(path) => format!(
+            StopOutcome::OneP => "Claude 本地服务已停止。".into(),
+            StopOutcome::ThreeP(None) => "Claude 本地服务已停止，Profile 已恢复。".into(),
+            StopOutcome::ThreeP(Some(path)) => format!(
                 "Claude 本地服务已停止。已保留修改后的 configLibrary，原备份已归档到 {}",
                 path.display()
             ),
         },
+        "prepare" => prepare_one_p_assets(&root, &host().load_config()?)?,
+        "trust" => {
+            ensure!(nss::certutil_available(), "{}", nss::MISSING_CERTUTIL_HINT);
+            prepare_one_p_assets(&root, &host().load_config()?)?;
+            nss::trust_ca(&super::ca_pem_path(&root))?;
+            "当前用户已信任这张本地证书。".into()
+        }
+        "untrust" => {
+            nss::untrust_ca(&super::ca_pem_path(&root))?;
+            "已从当前用户的 NSS 证书库移除本地证书信任。".into()
+        }
+        "sync_sessions" => sync_one_p_sessions(&main_profile()?, &root, &host().load_config()?)?,
         _ => return capabilities::check_linux_action(action, None).map(|()| unreachable!()),
     };
     super::action_result(message)

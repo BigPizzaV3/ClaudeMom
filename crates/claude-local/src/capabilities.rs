@@ -14,28 +14,63 @@ pub struct ClaudeLocalCapabilities {
     pub supports_extensions: bool,
     pub supports_localization: bool,
     pub supports_dictation: bool,
+    pub supports_native_desktop: bool,
     pub can_launch_three_p: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub three_p_block_reason: Option<String>,
+    pub can_launch_one_p: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub one_p_block_reason: Option<String>,
 }
 
-pub(crate) const FULL_MODE_PLATFORM: bool = cfg!(any(target_os = "macos", windows));
+/// 支持录制版（1p）与本机版（3p）双模式的平台：macOS、Windows、Linux。
+pub(crate) const ONE_P_PLATFORM: bool =
+    cfg!(any(target_os = "macos", windows, target_os = "linux"));
+/// 具备原生桌面特性（Cowork、电脑控制、后台模式、Quick Write、录屏示教、模拟器、Artifact App、自动接管、开机自启）的平台。
+pub(crate) const NATIVE_DESKTOP_PLATFORM: bool = cfg!(any(target_os = "macos", windows));
+/// 编入本地听写（SenseVoice）的平台。
+pub(crate) const SUPPORTS_VOICE: bool = NATIVE_DESKTOP_PLATFORM && cfg!(feature = "dictation");
 
 pub(crate) fn capabilities_with_profile(
     status: &ClaudeLocalStatus,
     profile_blocked: bool,
+    one_p_extra_block: Option<String>,
 ) -> ClaudeLocalCapabilities {
     // Linux 从 ASAR 确认版本；找到启动器但读不到版本时还不能启动。
+    let base_block_reason = if !ONE_P_PLATFORM {
+        Some("当前平台不支持 Claude 本地服务".into())
+    } else if profile_blocked {
+        Some("Claude 配置正被占用或暂不可用".into())
+    } else if status.pending_profile_restore {
+        Some("需要先停止并恢复 Claude 配置".into())
+    } else if !status.supported {
+        Some("没有找到 Claude Desktop".into())
+    } else if cfg!(target_os = "linux") && status.version.is_empty() {
+        Some("无法读取 Claude Desktop 版本信息（app.asar）".into())
+    } else if !status.node_available {
+        Some("需要 Node.js（支持 fetch 与 WebSocket 的版本）".into())
+    } else {
+        None
+    };
+    let can_launch_three_p = base_block_reason.is_none();
+    let three_p_block_reason = base_block_reason.clone();
+    let one_p_block_reason = base_block_reason.or(one_p_extra_block).or_else(|| {
+        (ONE_P_PLATFORM && !status.ca_trusted).then(|| "首次使用需要信任本地证书".into())
+    });
+    let can_launch_one_p = one_p_block_reason.is_none();
+
     ClaudeLocalCapabilities {
         platform: std::env::consts::OS,
         profile_blocked,
-        supports_one_p: FULL_MODE_PLATFORM,
-        supports_extensions: FULL_MODE_PLATFORM,
-        supports_localization: FULL_MODE_PLATFORM,
-        supports_dictation: FULL_MODE_PLATFORM && cfg!(feature = "dictation"),
-        can_launch_three_p: (FULL_MODE_PLATFORM || cfg!(target_os = "linux"))
-            && status.supported
-            && status.node_available
-            && !profile_blocked
-            && (!cfg!(target_os = "linux") || !status.version.is_empty()),
+        supports_one_p: ONE_P_PLATFORM,
+        supports_extensions: ONE_P_PLATFORM,
+        supports_localization: ONE_P_PLATFORM,
+        supports_dictation: SUPPORTS_VOICE,
+        supports_native_desktop: NATIVE_DESKTOP_PLATFORM,
+        can_launch_three_p,
+        three_p_block_reason,
+        can_launch_one_p,
+        one_p_block_reason,
     }
 }
 
@@ -51,54 +86,37 @@ pub(crate) fn check_linux_action(
         "launch" => {
             let config = config
                 .filter(|config| config.enabled)
-                .ok_or_else(|| anyhow::anyhow!("请先开启 Linux 3p 本地服务"))?;
+                .ok_or_else(|| anyhow::anyhow!("请先开启 Claude 本地服务"))?;
             validate_linux_config(config)?;
         }
-        "stop" => {}
-        "trust" | "untrust" | "trust_machine" | "prepare" | "sync_sessions" => {
-            anyhow::bail!("Linux 3p 模式不支持此操作")
-        }
+        "stop" | "prepare" | "trust" | "untrust" | "sync_sessions" => {}
+        "trust_machine" => anyhow::bail!("本机根证书信任仅支持 Windows"),
         _ => anyhow::bail!("未知的 Claude 本地服务操作"),
     }
     Ok(())
 }
 
-/// 同一张表用于规范化生效值、检查启动条件和校验用户修改。
-#[cfg(target_os = "linux")]
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Flag {
-    /// 生效时关闭；启动和新启用都拒绝。
-    Reject,
-    /// 生效时关闭；历史值不影响启动，但禁止新启用。
-    Disable,
-    /// 保留历史值；不影响启动，也不允许新启用。
-    Keep,
-}
-
+/// Linux 暂不支持的 10 个原生桌面开关；其余 1p / 3p 配置（含内置浏览器、并行子会话）均允许读写。
 #[cfg(target_os = "linux")]
 macro_rules! linux_flags {
     ($config:expr) => {{
         let crate::ClaudeLocalSettings {
-            localization,
             voice_input,
             computer_use,
             background_mode,
             force_background_mode,
             cowork,
-            hub_home,
-            import_cli_sessions,
-            remote_control,
-            remote_control_lan,
             auto_takeover,
             quick_write,
             watch_record,
             simulator,
             artifact_apps,
-            builtin_browser,
-            side_sessions,
             enabled: _,
             model: _,
-            session_sync,
+            localization: _,
+            hub_home: _,
+            import_cli_sessions: _,
+            session_sync: _,
             three_p_mode: _,
             template: _,
             display_name: _,
@@ -107,89 +125,54 @@ macro_rules! linux_flags {
             list_all_models: _,
             hide_unrouted_models: _,
             code_share_home: _,
+            remote_control: _,
+            remote_control_lan: _,
             remote_control_port: _,
+            builtin_browser: _,
+            side_sessions: _,
         } = $config;
         [
-            ("localization", localization, Flag::Disable),
-            ("sessionSync", session_sync, Flag::Disable),
-            ("voiceInput", voice_input, Flag::Reject),
-            ("computerUse", computer_use, Flag::Reject),
-            ("backgroundMode", background_mode, Flag::Reject),
-            ("forceBackgroundMode", force_background_mode, Flag::Reject),
-            ("cowork", cowork, Flag::Reject),
-            ("hubHome", hub_home, Flag::Keep),
-            ("importCliSessions", import_cli_sessions, Flag::Keep),
-            ("remoteControl", remote_control, Flag::Reject),
-            ("remoteControlLan", remote_control_lan, Flag::Disable),
-            ("autoTakeover", auto_takeover, Flag::Reject),
-            ("quickWrite", quick_write, Flag::Reject),
-            ("watchRecord", watch_record, Flag::Reject),
-            ("simulator", simulator, Flag::Reject),
-            ("artifactApps", artifact_apps, Flag::Reject),
-            ("builtinBrowser", builtin_browser, Flag::Reject),
-            ("sideSessions", side_sessions, Flag::Reject),
+            ("voiceInput", voice_input),
+            ("computerUse", computer_use),
+            ("backgroundMode", background_mode),
+            ("forceBackgroundMode", force_background_mode),
+            ("cowork", cowork),
+            ("autoTakeover", auto_takeover),
+            ("quickWrite", quick_write),
+            ("watchRecord", watch_record),
+            ("simulator", simulator),
+            ("artifactApps", artifact_apps),
         ]
     }};
 }
 
-/// Linux 只启用 3p；隐藏项保留在宿主原始设置中。
+/// Linux 支持录制版（1p）与本机版（3p），仅关闭当前平台不支持的 10 个开关；原始值保留在宿主设置中。
 #[cfg(target_os = "linux")]
 pub fn normalize_linux_settings(settings: &mut crate::ClaudeLocalSettings) {
-    settings.three_p_mode = true;
-    settings.remote_control_port = 0;
-    for (_, value, policy) in linux_flags!(settings) {
-        if policy != Flag::Keep {
-            *value = false;
-        }
+    for (_, value) in linux_flags!(settings) {
+        *value = false;
     }
 }
 
-/// 启动与重连共用同一组 3p 配置限制。
+/// 启动与重连共用同一组 Linux 平台限制。
 #[cfg(target_os = "linux")]
 pub(crate) fn validate_linux_config(config: &crate::ClaudeLocalSettings) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        config.three_p_mode,
-        "Linux 只支持由本地推理网关启动的 3p 模式"
-    );
-    for (name, value, policy) in linux_flags!(config) {
-        anyhow::ensure!(
-            policy != Flag::Reject || !*value,
-            "Linux 3p 模式不支持 {name}"
-        );
+    for (name, value) in linux_flags!(config) {
+        anyhow::ensure!(!*value, "Linux 暂不支持 {name}");
     }
     Ok(())
 }
 
-/// 跨平台配置可保留历史值；Linux 允许关闭不支持的选项。
+/// 跨平台配置可保留历史值；Linux 允许关闭不支持的选项，禁止新启用。
 #[cfg(target_os = "linux")]
 pub(crate) fn validate_linux_changes(
     previous: &crate::ClaudeLocalSettings,
     config: &crate::ClaudeLocalSettings,
 ) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        config.three_p_mode || !previous.three_p_mode,
-        "Linux 只支持由本地推理网关启动的 3p 模式"
-    );
-    for ((name, requested, _), (_, before, _)) in
+    for ((name, requested), (_, before)) in
         linux_flags!(config).into_iter().zip(linux_flags!(previous))
     {
-        anyhow::ensure!(!*requested || *before, "Linux 3p 模式不支持 {name}");
-    }
-    anyhow::ensure!(
-        config.remote_control_port == 0
-            || config.remote_control_port == previous.remote_control_port,
-        "Linux 3p 模式不支持 remoteControlPort"
-    );
-    anyhow::ensure!(
-        config.template.is_empty() || config.template == previous.template,
-        "Linux 3p 模式不支持 template"
-    );
-    for (name, before, requested) in [
-        ("displayName", &previous.display_name, &config.display_name),
-        ("email", &previous.email, &config.email),
-        ("plan", &previous.plan, &config.plan),
-    ] {
-        anyhow::ensure!(before == requested, "Linux 3p 模式不支持 {name}");
+        anyhow::ensure!(!*requested || *before, "Linux 暂不支持 {name}");
     }
     Ok(())
 }
@@ -198,190 +181,8 @@ pub(crate) fn validate_linux_changes(
 mod tests {
     use super::*;
 
-    #[test]
-    fn linux_disables_session_sync_and_rejects_its_action() {
-        let mut settings = crate::ClaudeLocalSettings {
-            session_sync: true,
-            ..Default::default()
-        };
-        normalize_linux_settings(&mut settings);
-        assert!(!settings.session_sync);
-        let requested = crate::ClaudeLocalSettings {
-            session_sync: true,
-            ..settings.clone()
-        };
-        assert!(
-            validate_linux_changes(&settings, &requested)
-                .unwrap_err()
-                .to_string()
-                .contains("sessionSync")
-        );
-        assert!(
-            check_linux_action("sync_sessions", None)
-                .unwrap_err()
-                .to_string()
-                .contains("不支持")
-        );
-    }
-
-    #[test]
-    fn forbidden_operations_do_not_even_access_the_host() {
-        // 未安装 Host，拒绝操作时不得访问宿主。
-        for action in [
-            "trust",
-            "untrust",
-            "trust_machine",
-            "prepare",
-            "sync_sessions",
-        ] {
-            assert!(
-                check_linux_action(action, None)
-                    .err()
-                    .unwrap()
-                    .to_string()
-                    .contains("Linux 3p")
-            );
-        }
-        let old = crate::ClaudeLocalSettings {
-            enabled: true,
-            three_p_mode: false,
-            voice_input: true,
-            ..Default::default()
-        };
-        assert!(check_linux_action("launch", Some(&old)).is_err());
-        assert!(check_linux_action("resume", Some(&old)).is_err());
-        let mut effective = crate::ClaudeLocalSettings {
-            three_p_mode: true,
-            voice_input: false,
-            cowork: false,
-            ..old
-        };
-        assert!(check_linux_action("launch", Some(&effective)).is_ok());
-        effective.enabled = false;
-        assert!(validate_linux_config(&effective).is_ok());
-        assert!(
-            check_linux_action("resume", Some(&effective))
-                .unwrap_err()
-                .to_string()
-                .contains("未知")
-        );
-        for change in [
-            |config: &mut crate::ClaudeLocalSettings| config.voice_input = true,
-            |config: &mut crate::ClaudeLocalSettings| config.computer_use = true,
-            |config: &mut crate::ClaudeLocalSettings| config.background_mode = true,
-            |config: &mut crate::ClaudeLocalSettings| config.force_background_mode = true,
-            |config: &mut crate::ClaudeLocalSettings| config.cowork = true,
-            |config: &mut crate::ClaudeLocalSettings| config.remote_control = true,
-            |config: &mut crate::ClaudeLocalSettings| config.auto_takeover = true,
-            |config: &mut crate::ClaudeLocalSettings| config.quick_write = true,
-            |config: &mut crate::ClaudeLocalSettings| config.watch_record = true,
-            |config: &mut crate::ClaudeLocalSettings| config.simulator = true,
-            |config: &mut crate::ClaudeLocalSettings| config.artifact_apps = true,
-            |config: &mut crate::ClaudeLocalSettings| config.builtin_browser = true,
-            |config: &mut crate::ClaudeLocalSettings| config.side_sessions = true,
-        ] {
-            let mut config = effective.clone();
-            change(&mut config);
-            assert!(validate_linux_config(&config).is_err());
-        }
-    }
-
-    #[test]
-    fn linux_disables_remote_control_and_auto_takeover_and_rejects_changes() {
-        let mut settings = crate::ClaudeLocalSettings {
-            remote_control: true,
-            remote_control_lan: true,
-            remote_control_port: 8787,
-            auto_takeover: true,
-            ..Default::default()
-        };
-        normalize_linux_settings(&mut settings);
-        assert!(
-            !settings.remote_control
-                && !settings.remote_control_lan
-                && settings.remote_control_port == 0
-                && !settings.auto_takeover
-        );
-        for (name, change) in [
-            (
-                "remoteControl",
-                (|config: &mut crate::ClaudeLocalSettings| config.remote_control = true)
-                    as fn(&mut crate::ClaudeLocalSettings),
-            ),
-            ("remoteControlLan", |config| {
-                config.remote_control_lan = true
-            }),
-            ("autoTakeover", |config| config.auto_takeover = true),
-            ("remoteControlPort", |config| {
-                config.remote_control_port = 8787
-            }),
-        ] {
-            let mut requested = settings.clone();
-            change(&mut requested);
-            assert!(
-                validate_linux_changes(&settings, &requested)
-                    .unwrap_err()
-                    .to_string()
-                    .contains(name),
-                "expected rejection for {name}"
-            );
-        }
-        let previous_with_port = crate::ClaudeLocalSettings {
-            remote_control_port: 8787,
-            ..settings.clone()
-        };
-        assert!(validate_linux_changes(&previous_with_port, &settings).is_ok());
-    }
-
-    #[test]
-    fn linux_disables_desktop_18x_features_and_rejects_changes() {
-        let mut settings = crate::ClaudeLocalSettings {
-            quick_write: true,
-            watch_record: true,
-            simulator: true,
-            artifact_apps: true,
-            builtin_browser: true,
-            side_sessions: true,
-            ..Default::default()
-        };
-        let previous = settings.clone();
-        normalize_linux_settings(&mut settings);
-        assert!(
-            !settings.quick_write
-                && !settings.watch_record
-                && !settings.simulator
-                && !settings.artifact_apps
-                && !settings.builtin_browser
-                && !settings.side_sessions
-        );
-        for (name, change) in [
-            (
-                "quickWrite",
-                (|config: &mut crate::ClaudeLocalSettings| config.quick_write = true)
-                    as fn(&mut crate::ClaudeLocalSettings),
-            ),
-            ("watchRecord", |config| config.watch_record = true),
-            ("simulator", |config| config.simulator = true),
-            ("artifactApps", |config| config.artifact_apps = true),
-            ("builtinBrowser", |config| config.builtin_browser = true),
-            ("sideSessions", |config| config.side_sessions = true),
-        ] {
-            let mut requested = settings.clone();
-            change(&mut requested);
-            assert!(
-                validate_linux_changes(&settings, &requested)
-                    .unwrap_err()
-                    .to_string()
-                    .contains(name),
-                "expected rejection for {name}"
-            );
-        }
-        assert!(validate_linux_changes(&previous, &settings).is_ok());
-    }
-
-    #[test]
-    fn linux_report_separates_build_install_and_readiness() {
-        let mut status = ClaudeLocalStatus {
+    fn sample_status() -> ClaudeLocalStatus {
+        ClaudeLocalStatus {
             supported: false,
             source_app: String::new(),
             version: String::new(),
@@ -393,6 +194,7 @@ mod tests {
             port: None,
             ca_ready: false,
             ca_trusted: false,
+            ca_revocable: false,
             ca_machine_supported: false,
             ca_machine_trusted: false,
             templates: Vec::new(),
@@ -405,21 +207,237 @@ mod tests {
             warning: None,
             warning_is_upstream: false,
             needs_restart: false,
+        }
+    }
+
+    #[test]
+    fn linux_allows_dual_mode_settings_and_normalizes_only_ten_unsupported_flags() {
+        let mut settings = crate::ClaudeLocalSettings {
+            enabled: true,
+            three_p_mode: false,
+            localization: true,
+            hub_home: true,
+            import_cli_sessions: true,
+            code_share_home: Some(false),
+            session_sync: true,
+            hide_unrouted_models: false,
+            builtin_browser: true,
+            side_sessions: true,
+            remote_control: true,
+            remote_control_lan: true,
+            remote_control_port: 8787,
+            template: "a4ced7f85b".into(),
+            display_name: "Ada".into(),
+            email: "ada@example.com".into(),
+            plan: "pro".into(),
+            voice_input: true,
+            computer_use: true,
+            background_mode: true,
+            force_background_mode: true,
+            cowork: true,
+            auto_takeover: true,
+            quick_write: true,
+            watch_record: true,
+            simulator: true,
+            artifact_apps: true,
+            ..Default::default()
         };
-        let caps = capabilities_with_profile(&status, false);
-        assert_eq!(caps.platform, "linux");
+        normalize_linux_settings(&mut settings);
         assert!(
-            !caps.can_launch_three_p
-                && !caps.supports_one_p
-                && !caps.supports_dictation
-                && !caps.supports_extensions
-                && !caps.supports_localization
+            !settings.three_p_mode
+                && settings.localization
+                && settings.hub_home
+                && settings.import_cli_sessions
+                && settings.code_share_home == Some(false)
+                && settings.session_sync
+                && !settings.hide_unrouted_models
+                && settings.builtin_browser
+                && settings.side_sessions
+                && settings.remote_control
+                && settings.remote_control_lan
+                && settings.remote_control_port == 8787
+                && settings.template == "a4ced7f85b"
+                && settings.display_name == "Ada"
+                && settings.email == "ada@example.com"
+                && settings.plan == "pro"
         );
+        assert!(
+            !settings.voice_input
+                && !settings.computer_use
+                && !settings.background_mode
+                && !settings.force_background_mode
+                && !settings.cowork
+                && !settings.auto_takeover
+                && !settings.quick_write
+                && !settings.watch_record
+                && !settings.simulator
+                && !settings.artifact_apps
+        );
+        assert!(validate_linux_config(&settings).is_ok());
+
+        // 支持在 1p（默认）与 3p 之间自由切换并修改所有受支持字段（含内置浏览器与并行子会话）。
+        let mut switched = settings.clone();
+        switched.three_p_mode = true;
+        switched.localization = false;
+        switched.session_sync = false;
+        switched.builtin_browser = false;
+        switched.side_sessions = false;
+        switched.remote_control = false;
+        switched.remote_control_port = 9001;
+        switched.template = "0f183c1216".into();
+        switched.display_name = "Grace".into();
+        switched.email = "grace@example.com".into();
+        switched.plan = "max".into();
+        assert!(validate_linux_changes(&settings, &switched).is_ok());
+        assert!(validate_linux_changes(&switched, &settings).is_ok());
+    }
+
+    #[test]
+    fn linux_actions_allow_one_p_and_three_p_and_reject_windows_machine_trust() {
+        for action in ["stop", "prepare", "trust", "untrust", "sync_sessions"] {
+            assert!(
+                check_linux_action(action, None).is_ok(),
+                "expected {action} to be allowed on Linux"
+            );
+        }
+        assert!(
+            check_linux_action("trust_machine", None)
+                .unwrap_err()
+                .to_string()
+                .contains("Windows")
+        );
+        assert!(
+            check_linux_action("resume", None)
+                .unwrap_err()
+                .to_string()
+                .contains("未知")
+        );
+
+        let mut one_p = crate::ClaudeLocalSettings {
+            enabled: true,
+            three_p_mode: false,
+            builtin_browser: true,
+            side_sessions: true,
+            ..Default::default()
+        };
+        normalize_linux_settings(&mut one_p);
+        assert!(check_linux_action("launch", Some(&one_p)).is_ok());
+
+        let three_p = crate::ClaudeLocalSettings {
+            three_p_mode: true,
+            ..one_p.clone()
+        };
+        assert!(check_linux_action("launch", Some(&three_p)).is_ok());
+
+        let disabled = crate::ClaudeLocalSettings {
+            enabled: false,
+            ..one_p.clone()
+        };
+        assert!(check_linux_action("launch", Some(&disabled)).is_err());
+
+        for (name, enable) in [
+            (
+                "voiceInput",
+                (|config: &mut crate::ClaudeLocalSettings| config.voice_input = true)
+                    as fn(&mut crate::ClaudeLocalSettings),
+            ),
+            ("computerUse", |config| config.computer_use = true),
+            ("backgroundMode", |config| config.background_mode = true),
+            ("forceBackgroundMode", |config| {
+                config.force_background_mode = true
+            }),
+            ("cowork", |config| config.cowork = true),
+            ("autoTakeover", |config| config.auto_takeover = true),
+            ("quickWrite", |config| config.quick_write = true),
+            ("watchRecord", |config| config.watch_record = true),
+            ("simulator", |config| config.simulator = true),
+            ("artifactApps", |config| config.artifact_apps = true),
+        ] {
+            let mut requested = one_p.clone();
+            enable(&mut requested);
+            assert!(
+                validate_linux_config(&requested)
+                    .unwrap_err()
+                    .to_string()
+                    .contains(name),
+                "expected config rejection for {name}"
+            );
+            assert!(
+                validate_linux_changes(&one_p, &requested)
+                    .unwrap_err()
+                    .to_string()
+                    .contains(name),
+                "expected change rejection for {name}"
+            );
+            assert!(validate_linux_changes(&requested, &one_p).is_ok());
+        }
+    }
+
+    #[test]
+    fn linux_report_separates_dual_mode_capabilities_and_launch_readiness() {
+        let mut status = sample_status();
+        let caps = capabilities_with_profile(&status, false, None);
+        assert_eq!(caps.platform, "linux");
+        assert!(caps.supports_one_p && caps.supports_localization && caps.supports_extensions);
+        assert!(!caps.supports_dictation && !caps.supports_native_desktop);
+        assert!(!caps.can_launch_three_p && !caps.can_launch_one_p);
+        assert!(caps.three_p_block_reason.is_some() && caps.one_p_block_reason.is_some());
+
+        // 找到启动器但未读出 app.asar 版本：1p 和 3p 都不得启动。
         status.supported = true;
-        assert!(!capabilities_with_profile(&status, false).can_launch_three_p);
-        status.version = "6.28899.6".into();
-        assert!(capabilities_with_profile(&status, false).can_launch_three_p);
-        let blocked = capabilities_with_profile(&status, true);
-        assert!(blocked.profile_blocked && !blocked.can_launch_three_p);
+        let unreadable = capabilities_with_profile(&status, false, None);
+        assert!(!unreadable.can_launch_three_p && !unreadable.can_launch_one_p);
+        assert!(
+            unreadable
+                .one_p_block_reason
+                .as_deref()
+                .unwrap_or_default()
+                .contains("app.asar")
+        );
+
+        // 版本可读但证书未信任：3p 可启动，1p 等待 NSS 证书信任。
+        status.version = "18.35363.2".into();
+        let untrusted = capabilities_with_profile(&status, false, None);
+        assert!(untrusted.can_launch_three_p && untrusted.three_p_block_reason.is_none());
+        assert!(!untrusted.can_launch_one_p);
+        assert!(
+            untrusted
+                .one_p_block_reason
+                .as_deref()
+                .unwrap_or_default()
+                .contains("证书")
+        );
+
+        // 额外 1p 阻塞原因（例如缺少 certutil）在基础环境就绪时优先于证书未信任提示，但不覆盖基础阻塞。
+        let missing_certutil =
+            capabilities_with_profile(&status, false, Some("缺少 certutil".into()));
+        assert!(missing_certutil.can_launch_three_p && !missing_certutil.can_launch_one_p);
+        assert_eq!(
+            missing_certutil.one_p_block_reason.as_deref(),
+            Some("缺少 certutil")
+        );
+
+        // 信任证书后 1p 与 3p 均可启动。
+        status.ca_trusted = true;
+        let ready = capabilities_with_profile(&status, false, None);
+        assert!(ready.can_launch_three_p && ready.can_launch_one_p);
+        assert!(ready.three_p_block_reason.is_none() && ready.one_p_block_reason.is_none());
+
+        // Profile 阻塞或待恢复时两者均不可启动。
+        let blocked = capabilities_with_profile(&status, true, Some("缺少 certutil".into()));
+        assert!(
+            blocked.profile_blocked && !blocked.can_launch_three_p && !blocked.can_launch_one_p
+        );
+        assert!(
+            blocked
+                .one_p_block_reason
+                .as_deref()
+                .unwrap_or_default()
+                .contains("占用")
+        );
+
+        status.pending_profile_restore = true;
+        let restoring = capabilities_with_profile(&status, false, None);
+        assert!(!restoring.can_launch_three_p && !restoring.can_launch_one_p);
     }
 }

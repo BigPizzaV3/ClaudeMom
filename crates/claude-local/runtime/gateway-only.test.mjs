@@ -34,6 +34,13 @@ test("gateway-only mode requires its own client token", async (t) => {
     assert.equal(runtimeConfig({ ...env, CLAUDE_LOCAL_MANAGED: managed, CLAUDE_LOCAL_GATEWAY_ONLY: "0",
       CLAUDE_LOCAL_GATEWAY_CLIENT_TOKEN: "unused" }).clientToken, "provider");
   }
+  // Full-mode managed proxy accepts an optional CLAUDE_LOCAL_CLIENT_TOKEN override while keeping key for upstream.
+  assert.equal(runtimeConfig({ ...env, CLAUDE_LOCAL_MANAGED: "1", CLAUDE_LOCAL_GATEWAY_ONLY: "0",
+    CLAUDE_LOCAL_CLIENT_TOKEN: "session-token" }).clientToken, "session-token");
+  assert.throws(() => runtimeConfig({ ...env, CLAUDE_LOCAL_MANAGED: "1", CLAUDE_LOCAL_GATEWAY_ONLY: "0",
+    CLAUDE_LOCAL_CLIENT_TOKEN: "" }), /Invalid Claude local gateway configuration/);
+  assert.equal(runtimeConfig({ ...env, CLAUDE_LOCAL_MANAGED: "0", CLAUDE_LOCAL_GATEWAY_ONLY: "0",
+    CLAUDE_LOCAL_CLIENT_TOKEN: "ignored-unmanaged" }).clientToken, "provider");
   assert.throws(() => runtimeConfig({ ...env, CLAUDE_LOCAL_MANAGED: "0" }), /requires managed mode/);
 });
 

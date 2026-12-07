@@ -13,7 +13,9 @@ dictation = ["dep:sherpa-onnx", "dep:tokio", "dep:tokio-tungstenite", "dep:futur
 
 [dependencies]
 anyhow.workspace = true
+base64.workspace = true
 directories.workspace = true
+rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "pem", "ring"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -24,7 +26,6 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 url = "2"
-rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "pem", "ring"] }
 futures-util = { workspace = true, optional = true }
 http = { version = "1", optional = true }
 reqwest = { workspace = true, optional = true }
@@ -40,7 +41,6 @@ tokio = { workspace = true, optional = true, features = ["net", "sync"] }
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-base64.workspace = true
 sha1 = "0.10"
 windows = { version = "0.58", features = [
   "Win32_Foundation",
@@ -56,9 +56,7 @@ windows = { version = "0.58", features = [
 ] }
 
 [dev-dependencies]
-rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "pem", "ring"] }
 sha1 = "0.10"
-base64.workspace = true
 # 测试程序在 main 之前进家目录沙箱（claude_local::test_sandbox），不碰用户的真实目录。
 ctor = "0.8"
 tempfile.workspace = true

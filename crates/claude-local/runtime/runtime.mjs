@@ -52,7 +52,9 @@ export function runtimeConfig(env = process.env) {
   }
   const gatewayOnly = env.CLAUDE_LOCAL_GATEWAY_ONLY === "1";
   if (gatewayOnly && !managed) throw new Error("Gateway-only mode requires managed mode");
-  const clientToken = gatewayOnly ? env.CLAUDE_LOCAL_GATEWAY_CLIENT_TOKEN : key;
+  const clientToken = gatewayOnly
+    ? env.CLAUDE_LOCAL_GATEWAY_CLIENT_TOKEN
+    : (managed && env.CLAUDE_LOCAL_CLIENT_TOKEN !== undefined ? env.CLAUDE_LOCAL_CLIENT_TOKEN : key);
   if (!clientToken || !isText(clientToken, 8192) || /[\r\n]/.test(clientToken) ||
     !isText(model, 512) || !model || !isText(smallModel, 512) || !smallModel ||
     !isText(key, 8192) || /[\r\n]/.test(key)) {

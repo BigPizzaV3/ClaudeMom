@@ -278,13 +278,13 @@ fn arg_tokens_and_user_data_dir_validation() {
         b"--type=renderer".to_vec(),
     ]);
     assert!(!valid.is_subprocess());
-    valid.validate_user_data_dir(&expected).unwrap();
+    valid.validate_user_data_dir(&expected, false).unwrap();
 
     let invalid = make_process(vec![
         exe.to_vec(),
         format!("--user-data-dir={}", wrong.display()).into_bytes(),
     ]);
-    assert!(invalid.validate_user_data_dir(&expected).is_err());
+    assert!(invalid.validate_user_data_dir(&expected, false).is_err());
 
     let alias = temp.path().join("profile link ");
     symlink(&expected, &alias).unwrap();
@@ -292,7 +292,7 @@ fn arg_tokens_and_user_data_dir_validation() {
         exe.to_vec(),
         format!("--user-data-dir={}", alias.display()).into_bytes(),
     ]);
-    raw.validate_user_data_dir(&expected).unwrap();
+    raw.validate_user_data_dir(&expected, false).unwrap();
 
     let title = |args: &str| {
         make_process(parse_cmdline(
@@ -310,23 +310,25 @@ fn arg_tokens_and_user_data_dir_validation() {
             format!("--user-data-dir={path}   "),
             format!("--user-data-dir={path} --"),
         ] {
-            title(&args).validate_user_data_dir(&expected).unwrap();
+            title(&args)
+                .validate_user_data_dir(&expected, false)
+                .unwrap();
         }
         for gap in [" ", "  "] {
             let process = title(&format!(
                 "-user-data-dir={path}{gap}--ozone-platform=wayland"
             ));
-            process.validate_user_data_dir(&expected).unwrap();
+            process.validate_user_data_dir(&expected, false).unwrap();
             assert!(process.has_arg("--ozone-platform=wayland"));
         }
         let renderer = title(&format!("--user-data-dir={path} --type=renderer"));
-        renderer.validate_user_data_dir(&expected).unwrap();
+        renderer.validate_user_data_dir(&expected, false).unwrap();
         assert!(renderer.is_subprocess());
 
         let terminated = title(&format!(
             "--user-data-dir={wrong} -user-data-dir={path} -- --user-data-dir={wrong} --type=renderer"
         ));
-        terminated.validate_user_data_dir(&expected).unwrap();
+        terminated.validate_user_data_dir(&expected, false).unwrap();
         assert!(!terminated.is_subprocess());
         for args in [
             format!("-user-data-dir={path} --user-data-dir={wrong}"),
@@ -334,7 +336,9 @@ fn arg_tokens_and_user_data_dir_validation() {
             format!("--user-data-dir={path} extra"),
         ] {
             assert!(
-                title(&args).validate_user_data_dir(&expected).is_err(),
+                title(&args)
+                    .validate_user_data_dir(&expected, false)
+                    .is_err(),
                 "{args}"
             );
         }
@@ -393,4 +397,129 @@ fn poll_exit_retries_eintr_and_reports_events() {
     assert!(!poll_exit(10, |_| Ok(0)).unwrap());
     assert!(poll_exit(10, |_| Ok(libc::POLLERR)).is_err());
     assert!(poll_exit(10, |_| Ok(libc::POLLNVAL)).is_err());
+}
+
+#[test]
+fn require_user_data_dir_enforces_explicit_matching_path() {
+    let temp = tempfile::tempdir().unwrap();
+    let expected = temp.path().join("dir with spaces/recorded/Claude");
+    let wrong = temp.path().join("other");
+    fs::create_dir_all(&expected).unwrap();
+    fs::create_dir_all(&wrong).unwrap();
+    let expected = fs::canonicalize(&expected).unwrap();
+    let wrong = fs::canonicalize(&wrong).unwrap();
+
+    let exe = b"/opt/my -app/claude-desktop";
+    let make_process = |argv| process_with_args(exe, argv);
+    let title = |args: &str| {
+        make_process(parse_cmdline(
+            format!("/opt/my -app/claude-desktop {args}\0\0").as_bytes(),
+        ))
+    };
+
+    // 真实 argv：显式匹配（含空格、单短横线、后值覆盖前值、符号链接别名与 `--` 截断）应通过。
+    for argv in [
+        vec![
+            exe.to_vec(),
+            format!("--user-data-dir={}", expected.display()).into_bytes(),
+        ],
+        vec![
+            exe.to_vec(),
+            format!("-user-data-dir={}", expected.display()).into_bytes(),
+        ],
+        vec![
+            exe.to_vec(),
+            format!("--user-data-dir={}", wrong.display()).into_bytes(),
+            format!("--user-data-dir={}", expected.display()).into_bytes(),
+            b"--".to_vec(),
+            format!("--user-data-dir={}", wrong.display()).into_bytes(),
+        ],
+    ] {
+        make_process(argv)
+            .validate_user_data_dir(&expected, true)
+            .unwrap();
+    }
+
+    let alias = temp.path().join("recorded link ");
+    symlink(&expected, &alias).unwrap();
+    make_process(vec![
+        exe.to_vec(),
+        format!("--user-data-dir={}", alias.display()).into_bytes(),
+    ])
+    .validate_user_data_dir(&expected, true)
+    .unwrap();
+
+    // 缺失或空值：validate_user_data_dir 仍放行（3p 兼容），require_user_data_dir 必须拒绝。
+    for argv in [
+        vec![exe.to_vec()],
+        vec![
+            exe.to_vec(),
+            b"--proxy-server=http://127.0.0.1:8080".to_vec(),
+        ],
+        vec![exe.to_vec(), b"--user-data-dir=".to_vec()],
+        vec![exe.to_vec(), b"-user-data-dir=".to_vec()],
+        vec![
+            exe.to_vec(),
+            format!("--user-data-dir={}", expected.display()).into_bytes(),
+            b"--user-data-dir=".to_vec(),
+        ],
+        vec![
+            exe.to_vec(),
+            b"--".to_vec(),
+            format!("--user-data-dir={}", expected.display()).into_bytes(),
+        ],
+    ] {
+        let proc = make_process(argv);
+        proc.validate_user_data_dir(&expected, false).unwrap();
+        assert!(proc.validate_user_data_dir(&expected, true).is_err());
+    }
+
+    // 指向其他路径或相对/不存在路径时必须拒绝。
+    for argv in [
+        vec![
+            exe.to_vec(),
+            format!("--user-data-dir={}", wrong.display()).into_bytes(),
+        ],
+        vec![exe.to_vec(), b"--user-data-dir=relative/Claude".to_vec()],
+        vec![
+            exe.to_vec(),
+            format!("--user-data-dir={}", temp.path().join("missing").display()).into_bytes(),
+        ],
+    ] {
+        assert!(
+            make_process(argv)
+                .validate_user_data_dir(&expected, true)
+                .is_err()
+        );
+    }
+
+    // setproctitle 单段命令行：含空格路径通过，缺失/空值/不匹配拒绝。
+    for parent in ["My Config", "My  Config", "My - Config"] {
+        let dir = temp.path().join(parent).join("recorded/Claude");
+        fs::create_dir_all(&dir).unwrap();
+        let dir = fs::canonicalize(&dir).unwrap();
+        let path = dir.display();
+        for args in [
+            format!("--user-data-dir={path}"),
+            format!("--user-data-dir={path} --proxy-server=http://127.0.0.1:9999 --lang=zh-CN"),
+            format!("-user-data-dir={path}  --ozone-platform=wayland"),
+            format!("--user-data-dir={path} --"),
+        ] {
+            title(&args).validate_user_data_dir(&dir, true).unwrap();
+        }
+        for args in [
+            "--proxy-server=http://127.0.0.1:9999".to_owned(),
+            "--user-data-dir=".to_owned(),
+            "--user-data-dir= --lang=zh-CN".to_owned(),
+            format!("--user-data-dir={path} --user-data-dir="),
+            format!("-- --user-data-dir={path}"),
+            format!("--user-data-dir={}", wrong.display()),
+            format!("--user-data-dir={path} extra"),
+        ] {
+            assert!(
+                title(&args).validate_user_data_dir(&dir, true).is_err(),
+                "should reject: {args}"
+            );
+        }
+    }
 }

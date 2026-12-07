@@ -7,7 +7,12 @@ use std::path::{Path, PathBuf};
 use anyhow::Context;
 
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
-    atomic_write_with(path, |file| file.write_all(bytes))
+    atomic_write_impl(path, true, |file| file.write_all(bytes))
+}
+
+/// 原子写入并固定 Unix 权限为 `0600`（不继承原文件更宽权限，且拒绝符号链接目标）。
+pub fn atomic_write_private(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    atomic_write_impl(path, false, |file| file.write_all(bytes))
 }
 
 /// 流式原子写入：内容由 `write_contents` 直接写进临时文件，调用方不必先把
@@ -16,24 +21,44 @@ pub fn atomic_write_with(
     path: &Path,
     write_contents: impl FnOnce(&mut File) -> std::io::Result<()>,
 ) -> anyhow::Result<()> {
-    // 目标是软链接时（常见于把 ~/.codex/config.toml 链到 dotfiles 仓库），
-    // 原子替换要落在链接指向的真实文件上；直接 rename 会把链接本身换成普通文件，
-    // 链接被悄悄断开，dotfiles 里的原文件不再更新。
-    let resolved = resolve_symlink_target(path);
+    atomic_write_impl(path, true, write_contents)
+}
+
+fn atomic_write_impl(
+    path: &Path,
+    preserve_permissions: bool,
+    write_contents: impl FnOnce(&mut File) -> std::io::Result<()>,
+) -> anyhow::Result<()> {
+    // 公开原子写遇到软链接时落在真实文件上（如链到 dotfiles 的 config.toml）；
+    // 私有写入（证书/密钥/扩展配置）直接拒绝软链接，避免写穿到外部路径。
+    let resolved = if preserve_permissions {
+        resolve_symlink_target(path)
+    } else {
+        anyhow::ensure!(
+            !fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()),
+            "私有文件不能是符号链接：{}",
+            path.display()
+        );
+        None
+    };
     let path = resolved.as_deref().unwrap_or(path);
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .with_context(|| format!("failed to create directory {}", parent.display()))?;
     }
 
-    // 保留原文件权限：临时文件默认权限不一定和它一致。
-    let existing_permissions = match fs::metadata(path) {
-        Ok(metadata) => Some(metadata.permissions()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => {
-            return Err(error)
-                .with_context(|| format!("failed to read permissions for {}", path.display()));
+    // 保留原文件权限：临时文件默认权限不一定和它一致；私有写入始终保持 0600。
+    let existing_permissions = if preserve_permissions {
+        match fs::metadata(path) {
+            Ok(metadata) => Some(metadata.permissions()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("failed to read permissions for {}", path.display()));
+            }
         }
+    } else {
+        None
     };
     let temp_path = temp_path_for(path);
     let mut options = File::options();
@@ -168,5 +193,14 @@ mod tests {
                 previous.unwrap_or(0o600)
             );
         }
+        atomic_write_private(&path, b"{}").unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+
+        let outside = root.path().join("outside.txt");
+        fs::write(&outside, b"keep").unwrap();
+        let link = root.path().join("private-link.json");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        assert!(atomic_write_private(&link, b"overwrite").is_err());
+        assert_eq!(fs::read(&outside).unwrap(), b"keep");
     }
 }

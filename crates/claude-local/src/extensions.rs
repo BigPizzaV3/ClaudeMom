@@ -46,9 +46,6 @@ const MAX_PACKAGE_FILES: usize = 500;
 const MAX_PACKAGE_BYTES: u64 = 20 * 1024 * 1024;
 
 /// 内置扩展（路径相对状态目录，随其它运行时资产一起安装）。
-#[cfg(target_os = "linux")]
-pub(crate) const BUILTIN: &[(&str, &[u8])] = &[];
-#[cfg(not(target_os = "linux"))]
 pub(crate) const BUILTIN: &[(&str, &[u8])] = &[
     (
         "extensions-builtin/desk-pet/manifest.json",
@@ -344,17 +341,6 @@ fn codexpp_info(
     }
 }
 
-/// 只有本人可读的原子写入（配置和注入计划里可能有密钥）。
-pub(crate) fn write_private(path: &Path, body: &[u8]) -> Result<()> {
-    crate::fsutil::atomic_write(path, body)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-    }
-    Ok(())
-}
-
 pub(crate) fn read_configs(root: &Path) -> BTreeMap<String, Map<String, Value>> {
     fs::read(root.join(CONFIG_FILE))
         .ok()
@@ -372,7 +358,10 @@ pub(crate) fn read_configs(root: &Path) -> BTreeMap<String, Map<String, Value>> 
 }
 
 pub(crate) fn write_configs(root: &Path, configs: &BTreeMap<String, Map<String, Value>>) -> Result<()> {
-    write_private(&root.join(CONFIG_FILE), &serde_json::to_vec_pretty(configs)?)
+    crate::fsutil::atomic_write_private(
+        &root.join(CONFIG_FILE),
+        &serde_json::to_vec_pretty(configs)?,
+    )
 }
 
 /// 页面回报的加载结果：`{ "scripts": { "<key>": {...} } }`。
@@ -741,7 +730,10 @@ pub fn page_status() -> Map<String, Value> {
 pub fn record_page_status(status: &Value) -> Result<()> {
     let root = crate::backend::root_dir();
     crate::private_dir(&root)?;
-    write_private(&root.join(STATUS_FILE), &serde_json::to_vec(&clean_status(status))?)
+    crate::fsutil::atomic_write_private(
+        &root.join(STATUS_FILE),
+        &serde_json::to_vec(&clean_status(status))?,
+    )
 }
 
 /// 页面回报的内容只留认识的字段、截到合理的长度（规则同 runtime/page-api.mjs 的 cleanStatus）：
@@ -854,14 +846,9 @@ mod tests {
     #[test]
     fn builtin_extensions_are_valid_and_complete() {
         let builtin = builtin_manifests();
-        let expected: &[&str] = if cfg!(target_os = "linux") {
-            &[]
-        } else {
-            &["desk-pet", "wide-chat"]
-        };
         assert_eq!(
             builtin.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
-            expected
+            ["desk-pet", "wide-chat"]
         );
         for manifest in &builtin {
             for file in manifest.scripts.iter().chain(&manifest.styles) {
@@ -892,35 +879,23 @@ mod tests {
             list.iter()
                 .map(|item| (item.id.as_str(), item.builtin))
                 .collect::<Vec<_>>(),
-            if cfg!(target_os = "linux") {
-                &[("theme", false)][..]
-            } else {
-                &[("desk-pet", true), ("wide-chat", true), ("theme", false)][..]
-            }
+            [("desk-pet", true), ("wide-chat", true), ("theme", false)]
         );
         assert!(list.iter().all(|item| !item.enabled));
 
         let list = set_enabled_in(root.path(), "theme", true).unwrap();
         assert!(list.iter().find(|item| item.id == "theme").unwrap().enabled);
-        if cfg!(target_os = "linux") {
-            assert!(set_enabled_in(root.path(), "desk-pet", true).is_err());
-            assert_eq!(
-                read_enabled(root.path()).into_iter().collect::<Vec<_>>(),
-                ["theme"]
-            );
-        } else {
-            let list = set_enabled_in(root.path(), "desk-pet", true).unwrap();
-            assert!(
-                list.iter()
-                    .find(|item| item.id == "desk-pet")
-                    .unwrap()
-                    .enabled
-            );
-            assert_eq!(
-                read_enabled(root.path()).into_iter().collect::<Vec<_>>(),
-                ["desk-pet", "theme"]
-            );
-        }
+        let list = set_enabled_in(root.path(), "desk-pet", true).unwrap();
+        assert!(
+            list.iter()
+                .find(|item| item.id == "desk-pet")
+                .unwrap()
+                .enabled
+        );
+        assert_eq!(
+            read_enabled(root.path()).into_iter().collect::<Vec<_>>(),
+            ["desk-pet", "theme"]
+        );
 
         write_package(source.path(), "theme", "1.1.0");
         let imported = import_in(root.path(), source.path()).unwrap();
@@ -933,11 +908,7 @@ mod tests {
         assert!(!installed.exists());
         assert_eq!(
             read_enabled(root.path()).into_iter().collect::<Vec<_>>(),
-            if cfg!(target_os = "linux") {
-                &[][..]
-            } else {
-                &["desk-pet"][..]
-            }
+            ["desk-pet"]
         );
         assert!(set_enabled_in(root.path(), "theme", true).is_err());
     }
@@ -946,14 +917,11 @@ mod tests {
     fn import_rejects_bad_packages_and_leaves_nothing_behind() {
         let root = tempfile::tempdir().unwrap();
         let source = tempfile::tempdir().unwrap();
-        #[cfg(not(target_os = "linux"))]
-        {
-            write_package(source.path(), "desk-pet", "1.0.0");
-            assert!(
-                import_in(root.path(), source.path()).is_err(),
-                "和内置同 id"
-            );
-        }
+        write_package(source.path(), "desk-pet", "1.0.0");
+        assert!(
+            import_in(root.path(), source.path()).is_err(),
+            "和内置同 id"
+        );
         write_package(source.path(), "theme", "1.0.0");
         fs::remove_file(source.path().join("main.js")).unwrap();
         assert!(import_in(root.path(), source.path()).is_err(), "清单里的文件缺了");
@@ -1013,16 +981,12 @@ mod tests {
             .collect();
         assert_eq!(
             formats,
-            if cfg!(target_os = "linux") {
-                &[("demo", "codexpp"), ("theme", "manifest")][..]
-            } else {
-                &[
-                    ("desk-pet", "manifest"),
-                    ("wide-chat", "manifest"),
-                    ("demo", "codexpp"),
-                    ("theme", "manifest"),
-                ][..]
-            }
+            [
+                ("desk-pet", "manifest"),
+                ("wide-chat", "manifest"),
+                ("demo", "codexpp"),
+                ("theme", "manifest"),
+            ]
         );
         let item = list.iter().find(|item| item.id == "demo").unwrap();
         assert_eq!(item.capabilities, ["page", "styles", "backend", "codexOnly"]);
@@ -1134,7 +1098,6 @@ mod tests {
         assert!(enabled_assets_in(root.path()).is_empty());
 
         set_enabled_in(root.path(), "theme", true).unwrap();
-        #[cfg(not(target_os = "linux"))]
         set_enabled_in(root.path(), "wide-chat", true).unwrap();
         let assets = enabled_assets_in(root.path());
         let order: Vec<_> = assets
@@ -1143,18 +1106,13 @@ mod tests {
             .collect();
         assert_eq!(
             order,
-            if cfg!(target_os = "linux") {
-                &[("theme", "css/a.css", true), ("theme", "main.js", false)][..]
-            } else {
-                &[
-                    ("theme", "css/a.css", true),
-                    ("theme", "main.js", false),
-                    ("wide-chat", "wide-chat.js", false),
-                ][..]
-            }
+            [
+                ("theme", "css/a.css", true),
+                ("theme", "main.js", false),
+                ("wide-chat", "wide-chat.js", false),
+            ]
         );
         assert_eq!(assets[1].body, "window.main = 1;");
-        #[cfg(not(target_os = "linux"))]
         assert!(
             assets[2].body.contains("transcript-width"),
             "内置扩展取随程序打包的那份"
@@ -1170,14 +1128,7 @@ mod tests {
                 .into_iter()
                 .map(|asset| asset.file)
                 .collect();
-            assert_eq!(
-                files,
-                if cfg!(target_os = "linux") {
-                    &["css/a.css"][..]
-                } else {
-                    &["css/a.css", "wide-chat.js"][..]
-                }
-            );
+            assert_eq!(files, ["css/a.css", "wide-chat.js"]);
         }
     }
 

@@ -1,4 +1,4 @@
-//! Claude Desktop 本地接入核心：macOS / Windows 支持完整功能模式与 3p 网关，Linux 支持 3p 网关模式。
+//! Claude Desktop 本地接入核心：macOS / Windows / Linux 均支持录制版（1p）与本机版（3p）双模式。
 //!
 //! ClaudeMom 与 Codex++ 共用这一份。宿主实现 [`Host`]（状态目录、设置、上游、听写服务），
 //! 进程启动时 [`install_host`] 一次，然后调用 [`status`] / [`configure`] / [`perform`] 等。

@@ -1,4 +1,4 @@
-//! Linux 3p 的精简 Profile 事务引擎：单锁、三阶段（Applying → Active → Restoring）、同目录原子归档。
+//! Linux 3p / 1p 的精简 Profile 事务引擎：单锁、三阶段（Applying → Active → Restoring）、同目录原子归档。
 
 use crate::backend::{self, ProfileSet, gateway_meta};
 use crate::platform::linux::{self, FileLock, Image, Process, current_uid};
@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const SCHEMA: u64 = 1;
+const SCHEMA_V2: u64 = 2;
 const CONFIG_FILE: &str = "claude_desktop_config.json";
 const DEPLOYMENT_MODE_KEY: &str = "deploymentMode";
 const ENTERPRISE_CONFIG_KEY: &str = "enterpriseConfig";
@@ -45,38 +46,59 @@ pub(crate) enum Phase {
     Restoring,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// Profile 事务运行模式：`three_p` 写入真实 3p 网关配置，`one_p` 仅在独立隔离目录中运行。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Mode {
+    #[default]
+    ThreeP,
+    OneP,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct ConfigSnapshot {
     existed: bool,
     deployment_mode: Option<Value>,
     enterprise_config: Option<Value>,
 }
 
+/// 启动新事务的模式专属参数。
+#[derive(Clone, Debug)]
+pub(crate) enum BeginMode {
+    ThreeP { gateway_digest: String },
+    OneP { recorded_dir: PathBuf },
+}
+
 /// 启动新事务时写入日志的不可变会话参数。
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug)]
 pub(crate) struct BeginParams {
+    pub mode: BeginMode,
     pub id: String,
     pub owner: PathBuf,
     pub boot: String,
     pub binary: Image,
     pub port: u16,
     pub client_token: String,
-    pub gateway_digest: String,
     pub upstream_identity: String,
     pub config_hash: String,
 }
 
-/// 持久化在 `transaction.json` 中的单次 Linux 3p 会话事务。
+/// 持久化在 `transaction.json` 中的单次 Linux 会话事务（schema 1 为 3p，schema 2 支持 1p 隔离模式）。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Transaction {
     schema: u64,
+    #[serde(default)]
+    pub mode: Mode,
     pub id: String,
     pub owner: PathBuf,
     pub boot: String,
     pub binary: Image,
     pub port: u16,
     pub client_token: String,
+    #[serde(default)]
     pub gateway_digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded_dir: Option<PathBuf>,
     pub upstream_identity: String,
     pub config_hash: String,
     pub phase: Phase,
@@ -93,8 +115,8 @@ impl Transaction {
         format!("--claude-mom-transaction={}", self.id)
     }
 
-    pub fn user_data_dir(&self) -> &Path {
-        &self.three_p_dir
+    pub(crate) fn data_dir(&self) -> &Path {
+        self.recorded_dir.as_deref().unwrap_or(&self.three_p_dir)
     }
 }
 
@@ -249,53 +271,91 @@ impl ProfileLock {
         ensure_opt_dir(&self.three_p_dir.join(LIBRARY_DIR))
     }
 
-    /// 采集原始配置快照并以 `Phase::Applying` 落盘新事务日志。
+    /// 以 `Phase::Applying` 落盘新事务日志（3p 写 schema 1 并采集配置快照，1p 写 schema 2 且不触碰原生目录）。
     pub(crate) fn begin(&self, params: BeginParams) -> Result<Transaction> {
+        let (mode, digest) = match &params.mode {
+            BeginMode::ThreeP { gateway_digest } => (Mode::ThreeP, gateway_digest.as_str()),
+            BeginMode::OneP { .. } => (Mode::OneP, ""),
+        };
         validate_tx_fields(
+            mode,
             &params.id,
             &params.client_token,
             &params.boot,
             &params.owner,
             params.port,
-            &params.gateway_digest,
+            digest,
         )?;
         ensure!(self.read()?.is_none(), "存在未恢复的 Profile 事务");
 
-        for dir in [&self.mode_dir, &self.three_p_dir] {
-            if opt_meta(dir)?.is_none() {
-                fs::create_dir_all(dir)
-                    .with_context(|| format!("创建 Profile 目录失败：{}", dir.display()))?;
-                sync_parent(dir)?;
+        let (
+            schema,
+            gateway_digest,
+            recorded_dir,
+            one_p_original,
+            three_p_original,
+            had_original_library,
+        ) = match params.mode {
+            BeginMode::ThreeP { gateway_digest } => {
+                for dir in [&self.mode_dir, &self.three_p_dir] {
+                    if opt_meta(dir)?.is_none() {
+                        fs::create_dir_all(dir)
+                            .with_context(|| format!("创建 Profile 目录失败：{}", dir.display()))?;
+                        sync_parent(dir)?;
+                    }
+                }
+                let library = self.three_p_dir.join(LIBRARY_DIR);
+                let backup = self.three_p_dir.join(LIBRARY_BACKUP_DIR);
+                ensure_opt_dir(&library)?;
+                ensure!(
+                    opt_meta(&backup)?.is_none(),
+                    "存在未恢复备份：{}",
+                    backup.display()
+                );
+                (
+                    SCHEMA,
+                    gateway_digest,
+                    None,
+                    snapshot_config(&self.mode_dir.join(CONFIG_FILE))?,
+                    snapshot_config(&self.three_p_dir.join(CONFIG_FILE))?,
+                    opt_meta(&library)?.is_some(),
+                )
             }
-        }
-
-        let library = self.three_p_dir.join(LIBRARY_DIR);
-        let backup = self.three_p_dir.join(LIBRARY_BACKUP_DIR);
-        ensure_opt_dir(&library)?;
-        ensure!(
-            opt_meta(&backup)?.is_none(),
-            "存在未恢复备份：{}",
-            backup.display()
-        );
+            BeginMode::OneP { recorded_dir } => {
+                ensure_opt_dir(&recorded_dir)?;
+                let dir = canonical_path(&recorded_dir)?;
+                check_recorded_dir(&dir, &self.mode_dir, &self.three_p_dir)?;
+                (
+                    SCHEMA_V2,
+                    String::new(),
+                    Some(dir),
+                    ConfigSnapshot::default(),
+                    ConfigSnapshot::default(),
+                    false,
+                )
+            }
+        };
 
         let tx = Transaction {
-            schema: SCHEMA,
+            schema,
+            mode,
             id: params.id,
             owner: params.owner,
             boot: params.boot,
             binary: params.binary,
             port: params.port,
             client_token: params.client_token,
-            gateway_digest: params.gateway_digest,
+            gateway_digest,
+            recorded_dir,
             upstream_identity: params.upstream_identity,
             config_hash: params.config_hash,
             phase: Phase::Applying,
             process: None,
             mode_dir: self.mode_dir.clone(),
             three_p_dir: self.three_p_dir.clone(),
-            one_p_original: snapshot_config(&self.mode_dir.join(CONFIG_FILE))?,
-            three_p_original: snapshot_config(&self.three_p_dir.join(CONFIG_FILE))?,
-            had_original_library: opt_meta(&library)?.is_some(),
+            one_p_original,
+            three_p_original,
+            had_original_library,
         };
         write_json(&self.journal_path, &tx)?;
         Ok(tx)
@@ -303,6 +363,11 @@ impl ProfileLock {
 
     /// 备份原有 `configLibrary`、原子发布受管网关配置，并将两个 Profile 切到 `3p` 模式。
     pub(crate) fn apply(&self, tx: &Transaction, entry: &Value) -> Result<()> {
+        ensure!(
+            tx.mode == Mode::ThreeP,
+            "仅 3p 事务允许 apply：{:?}",
+            tx.mode
+        );
         ensure!(
             tx.phase == Phase::Applying,
             "仅 Applying 允许 apply：{:?}",
@@ -371,8 +436,23 @@ impl ProfileLock {
         Ok(())
     }
 
-    /// 重连前核对两个 Profile 仍处于 `3p` 模式且受管网关配置未被外部修改。
+    /// 重连前核对运行环境：3p 核对两个 Profile 与受管网关配置，1p 仅核对隔离目录有效且非软链。
     pub(crate) fn verify_gateway(&self, tx: &Transaction) -> Result<()> {
+        if tx.mode == Mode::OneP {
+            let dir = tx
+                .recorded_dir
+                .as_deref()
+                .context("1p 事务缺少 recorded_dir")?;
+            ensure!(
+                opt_meta(dir)?.is_some_and(|m| m.is_dir()),
+                "1p 数据目录不存在或非目录：{}",
+                dir.display()
+            );
+            let real = canonical_path(dir)?;
+            ensure!(real == dir, "1p 数据目录路径已变更：{}", dir.display());
+            return check_recorded_dir(&real, &self.mode_dir, &self.three_p_dir);
+        }
+
         for dir in [&self.mode_dir, &self.three_p_dir] {
             let path = dir.join(CONFIG_FILE);
             let is_3p = read_config_json(&path)?
@@ -387,9 +467,12 @@ impl ProfileLock {
         Ok(())
     }
 
-    /// 恢复两个 Profile 的配置键，并安全回收未改动的网关目录或同目录归档冲突备份。
+    /// 恢复 Profile：3p 恢复配置键并安全回收网关目录，1p 仅标记 `Restoring` 且不触碰原生目录。
     pub(crate) fn restore(&self, tx: &mut Transaction) -> Result<Option<PathBuf>> {
         self.mark_restoring(tx)?;
+        if tx.mode == Mode::OneP {
+            return Ok(None);
+        }
         restore_config(&self.mode_dir.join(CONFIG_FILE), &tx.one_p_original)?;
         restore_config(&self.three_p_dir.join(CONFIG_FILE), &tx.three_p_original)?;
         settle_library(&self.three_p_dir, SettleKind::TransactionRestore(tx))
@@ -449,7 +532,38 @@ fn stage_gateway(
     })
 }
 
+fn is_disjoint(a: &Path, b: &Path) -> bool {
+    !a.starts_with(b) && !b.starts_with(a)
+}
+
+/// 校验 1p 隔离目录为绝对路径，且与两个原生 Profile 目录严格不相交。
+pub(crate) fn check_recorded_dir(dir: &Path, mode_dir: &Path, three_p_dir: &Path) -> Result<()> {
+    ensure!(
+        dir.is_absolute(),
+        "1p 数据目录非绝对路径：{}",
+        dir.display()
+    );
+    ensure!(
+        !dir.components()
+            .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::CurDir))
+            && !dir
+                .as_os_str()
+                .as_encoded_bytes()
+                .split(|&b| b == b'/')
+                .any(|seg| seg == b"." || seg == b".."),
+        "1p 数据目录不能包含相对路径段：{}",
+        dir.display()
+    );
+    ensure!(
+        is_disjoint(dir, mode_dir) && is_disjoint(dir, three_p_dir),
+        "1p 数据目录不能与原生 Profile 目录重叠：{}",
+        dir.display()
+    );
+    Ok(())
+}
+
 fn validate_tx_fields(
+    mode: Mode,
     id: &str,
     client_token: &str,
     boot: &str,
@@ -466,11 +580,13 @@ fn validate_tx_fields(
         owner.display()
     );
     ensure!(port > 0, "网关端口不能为 0");
-    let valid_digest = gateway_digest.len() == 64
-        && gateway_digest
-            .bytes()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
-    ensure!(valid_digest, "网关配置摘要格式无效");
+    if mode == Mode::ThreeP {
+        let valid_digest = gateway_digest.len() == 64
+            && gateway_digest
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
+        ensure!(valid_digest, "网关配置摘要格式无效");
+    }
     Ok(())
 }
 
@@ -484,12 +600,34 @@ fn read_journal(
     };
     let value: Value = serde_json::from_slice(&bytes)
         .with_context(|| format!("事务日志 JSON 无效：{}", path.display()))?;
-    if value["schema"].as_u64() != Some(SCHEMA) {
+    if !matches!(value["schema"].as_u64(), Some(SCHEMA | SCHEMA_V2)) {
         return Err(UnknownSchema.into());
     }
     let tx: Transaction = serde_json::from_value(value)
         .with_context(|| format!("事务日志字段无效：{}", path.display()))?;
+    match tx.mode {
+        Mode::ThreeP => {
+            ensure!(
+                tx.recorded_dir.is_none(),
+                "3p 事务日志不得包含 recorded_dir：{}",
+                path.display()
+            );
+        }
+        Mode::OneP => {
+            ensure!(
+                tx.schema == SCHEMA_V2,
+                "事务日志版本 1 仅支持 3p 模式：{}",
+                path.display()
+            );
+            let recorded_dir = tx
+                .recorded_dir
+                .as_deref()
+                .with_context(|| format!("1p 事务日志缺少 recorded_dir：{}", path.display()))?;
+            check_recorded_dir(recorded_dir, expected_mode_dir, expected_three_p_dir)?;
+        }
+    }
     validate_tx_fields(
+        tx.mode,
         &tx.id,
         &tx.client_token,
         &tx.boot,
@@ -728,7 +866,7 @@ fn ensure_private_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn ensure_opt_dir(path: &Path) -> Result<()> {
+pub(crate) fn ensure_opt_dir(path: &Path) -> Result<()> {
     ensure!(
         opt_meta(path)?.is_none_or(|m| m.is_dir()),
         "路径不是目录：{}",

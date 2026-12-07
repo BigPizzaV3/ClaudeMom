@@ -4,9 +4,9 @@
 use super::super::checked;
 use super::super::write_gateway_library;
 use super::super::{
-    DICTATION_PREPARE_TIMEOUT, PROBE_TIMEOUT, claude_processes, code_share_home, full_code_dir,
-    gateway_config_entry, gateway_flag, hidden_command, home_dir, platform_supported, private_dir,
-    probe, profile_sets, runtime_slot, strip_inherited_proxy, upstream_web_proxy, write_private,
+    DICTATION_PREPARE_TIMEOUT, PROBE_TIMEOUT, claude_processes, gateway_config_entry, gateway_flag,
+    hidden_command, home_dir, platform_supported, private_dir, probe, profile_sets, runtime_slot,
+    strip_inherited_proxy, upstream_web_proxy, write_private,
 };
 #[cfg(windows)]
 use super::ca_thumbprint;
@@ -14,13 +14,13 @@ use super::ca_thumbprint;
 use super::via_launch_services;
 use super::{
     apply_code_dir, apply_egress_proxy_config, apply_real_profile, apply_real_profile_one_p,
-    ca_ready, claude_pids_on_proxy, local_launch_args, remove_managed_egress_config_libraries,
-    set_node_proxy_environment, sync_quick_write_preference, write_model_compact_windows,
+    ca_pem_path, ca_ready, claude_pids_on_proxy, local_launch_args,
+    remove_managed_egress_config_libraries, set_node_proxy_environment,
+    sync_quick_write_preference,
 };
 use crate::host::Upstream;
 #[cfg(windows)]
 use crate::host::host;
-use crate::settings::ClaudeLocalSettings;
 #[cfg(windows)]
 use anyhow::bail;
 use anyhow::{Context, Result, ensure};
@@ -50,19 +50,6 @@ pub(in crate::backend) fn source_supported(source: &Path) -> bool {
     {
         cfg!(target_os = "macos") && executable(source).is_file()
     }
-}
-
-// 完整功能模式的 PoC 数据路径：仅支持显式 dev 覆盖 CLAUDE_LOCAL_RECORDED_DIR
-// （指向含 .cache/ + mock/bootstrap.json 的录制目录）。正式环境不做祖先搜索，
-// 数据来自安装到 state 的 mock 模板 + 在线 SPA 写穿缓存。
-pub(in crate::backend) fn recorded_data_dir() -> Option<PathBuf> {
-    let valid = |dir: &Path| {
-        dir.join(".cache").is_dir() && dir.join("mock").join("bootstrap.json").is_file()
-    };
-    let dir = std::env::var("CLAUDE_LOCAL_RECORDED_DIR")
-        .ok()
-        .map(PathBuf::from)?;
-    valid(&dir).then_some(dir)
 }
 
 /// 关掉「经本机代理启动」的 Claude：`--proxy-server=http://127.0.0.1:<port>` 是它独有的标记，
@@ -160,7 +147,7 @@ pub(in crate::backend) fn process_alive(pid: u32) -> bool {
 
 #[cfg(windows)]
 pub(in crate::backend) fn ca_thumbprint_from_root(root: &Path) -> Option<String> {
-    fs::read(root.join("ca/ca.pem"))
+    fs::read(ca_pem_path(root))
         .ok()
         .and_then(|pem| ca_thumbprint(&pem))
 }
@@ -225,7 +212,7 @@ pub(in crate::backend) fn trust_ca_machine(root: &Path) -> Result<()> {
     if ca_trusted_machine(root) {
         return Ok(());
     }
-    let cert = root.join("ca/ca.pem");
+    let cert = ca_pem_path(root);
     let cert_str = cert
         .to_str()
         .context("本地证书路径包含无效 UTF-8 字符")?;
@@ -255,7 +242,7 @@ pub(in crate::backend) fn trust_ca(root: &Path) -> Result<()> {
         Command::new("/usr/bin/security")
             .args(["add-trusted-cert", "-r", "trustRoot", "-p", "ssl", "-p", "basic", "-k"])
             .arg(home_dir().join("Library/Keychains/login.keychain-db"))
-            .arg(root.join("ca/ca.pem")),
+            .arg(ca_pem_path(root)),
         Duration::from_secs(120),
         "本地证书尚未信任，请在系统授权窗口中允许后重试",
     )?;
@@ -264,7 +251,7 @@ pub(in crate::backend) fn trust_ca(root: &Path) -> Result<()> {
     checked(
         hidden_command("certutil")
             .args(["-user", "-addstore", "Root"])
-            .arg(root.join("ca/ca.pem")),
+            .arg(ca_pem_path(root)),
         Duration::from_secs(120),
         "本地证书尚未信任，请在 Windows 弹出的安全警告中点击“是”后重试",
     )?;
@@ -281,7 +268,7 @@ pub(in crate::backend) fn untrust_ca(root: &Path) -> Result<()> {
         platform_supported(),
         "本地证书信任目前仅支持 macOS 和 Windows"
     );
-    let cert = root.join("ca/ca.pem");
+    let cert = ca_pem_path(root);
     if !cert.is_file() {
         return Ok(());
     }
@@ -401,15 +388,6 @@ pub(in crate::backend) fn prepare_dictation(root: &Path, node: &Path) -> Result<
         last_error.unwrap_or_default().as_bytes(),
     )?;
     Ok(())
-}
-
-/// 按当前网关声明同步一次逐模型窗口；失败不影响启动。
-pub(in crate::backend) fn sync_model_compact_windows(root: &Path, config: &ClaudeLocalSettings, upstream: &Upstream) {
-    // 共用 ~/.claude 时不往用户自己的 settings.json 里写东西。
-    if code_share_home(config) {
-        return;
-    }
-    let _ = write_model_compact_windows(&full_code_dir(root), &upstream.model_windows);
 }
 
 /// 把一个已拼好参数/环境变量的 Command 换成另一个可执行文件（MSIX 别名重试用）。

@@ -421,16 +421,16 @@ pub fn page_plan(transport: PageTransport) -> PagePlan {
 pub(crate) fn refresh_page_plan_in(root: &Path, host: &[HostPagePackage]) -> Result<bool> {
     let body = serde_json::to_vec(&page_plan_in(root, host, PageTransport::Http))?;
     let path = root.join(PLAN_FILE);
+    anyhow::ensure!(
+        !fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_symlink()),
+        "私有文件不能是符号链接：{}",
+        path.display()
+    );
     if fs::read(&path).is_ok_and(|existing| existing == body) {
         return Ok(false);
     }
     crate::private_dir(root)?;
-    crate::fsutil::atomic_write(&path, &body)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
-    }
+    crate::fsutil::atomic_write_private(&path, &body)?;
     Ok(true)
 }
 
@@ -589,29 +589,24 @@ mod tests {
             .iter()
             .map(|segment| (segment.key.as_str(), segment.root.is_some()))
             .collect();
-        let expected: &[(&str, bool)] = if cfg!(target_os = "linux") {
-            &[("theme/a.css", true), ("theme/main.js", true)]
-        } else {
-            &[
+        assert_eq!(
+            keys,
+            [
                 ("theme/a.css", true),
                 ("theme/main.js", true),
                 ("wide-chat/wide-chat.js", false),
             ]
-        };
-        assert_eq!(keys, expected);
+        );
         let style = text_of(&plan.legacy[0].pieces, |_| "body{}".to_string());
         assert!(
             style.contains(r#"const tag = "theme/a.css";"#)
                 && style.contains(r#"node.textContent = "body{}";"#),
             "{style}"
         );
-        #[cfg(not(target_os = "linux"))]
-        {
-            let builtin = text_of(&plan.legacy[2].pieces, |_| {
-                unreachable!("内置扩展的内容直接在计划里")
-            });
-            assert!(builtin.contains("transcript-width"));
-        }
+        let builtin = text_of(&plan.legacy[2].pieces, |_| {
+            unreachable!("内置扩展的内容直接在计划里")
+        });
+        assert!(builtin.contains("transcript-width"));
     }
 
     /// 本地服务的 Node 测试（managed.test.mjs）用的计划样本就是这里生成的，两边对同一份形状。
@@ -657,5 +652,17 @@ mod tests {
         for group in ["api", "ctx", "constants"] {
             assert!(contract[group].as_array().is_some_and(|items| !items.is_empty()), "{group}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refresh_page_plan_rejects_symlink_even_with_identical_bytes() {
+        let root = tempfile::tempdir().unwrap();
+        let body = serde_json::to_vec(&page_plan_in(root.path(), &[], PageTransport::Http)).unwrap();
+        let outside = root.path().join("outside-plan.json");
+        fs::write(&outside, &body).unwrap();
+        std::os::unix::fs::symlink(&outside, root.path().join(PLAN_FILE)).unwrap();
+        assert!(refresh_page_plan_in(root.path(), &[]).is_err());
+        assert_eq!(fs::read(&outside).unwrap(), body);
     }
 }

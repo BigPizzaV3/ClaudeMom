@@ -349,21 +349,34 @@ impl Process {
         format!("{} {}", self.pid, args.join(" "))
     }
 
-    /// 若命令行显式指定了 `--user-data-dir`，核对它指向当前锁定的 3p 目录。
-    pub fn validate_user_data_dir(&self, expected: &Path) -> Result<()> {
-        let tokens = arg_tokens(&self.argv, &self.image.path);
-        let explicit = tokens.iter().rev().copied().find_map(user_data_dir_value);
-        if let Some(raw_dir) = explicit.filter(|val| !val.is_empty()) {
-            let dir = Path::new(OsStr::from_bytes(raw_dir));
-            let matches = dir.is_absolute() && dir.canonicalize().is_ok_and(|p| p == expected);
+    pub(crate) fn user_data_dir(&self) -> Option<&Path> {
+        arg_tokens(&self.argv, &self.image.path)
+            .into_iter()
+            .rev()
+            .find_map(user_data_dir_value)
+            .filter(|val| !val.is_empty())
+            .map(|val| Path::new(OsStr::from_bytes(val)))
+    }
+
+    /// 核对显式指定的 Profile，1p 必须带此参数。
+    pub fn validate_user_data_dir(&self, expected: &Path, required: bool) -> Result<()> {
+        let Some(dir) = self.user_data_dir() else {
             ensure!(
-                matches,
-                "进程 {} 的配置目录 {} 与锁定目录 {} 不一致",
+                !required,
+                "进程 {} 未显式指定 --user-data-dir（预期 {}）",
                 self.pid,
-                dir.display(),
                 expected.display()
             );
-        }
+            return Ok(());
+        };
+        let matches = dir.is_absolute() && dir.canonicalize().is_ok_and(|p| p == expected);
+        ensure!(
+            matches,
+            "进程 {} 的配置目录 {} 与锁定目录 {} 不一致",
+            self.pid,
+            dir.display(),
+            expected.display()
+        );
         Ok(())
     }
 }
@@ -553,6 +566,16 @@ impl Proc {
             return Ok(Vec::new());
         }
 
+        self.matching_processes(|process| {
+            (marker.is_some_and(|flag| process.has_arg(flag)) && !process.is_subprocess())
+                || images.iter().any(|image| process.is_desktop(image))
+        })
+    }
+
+    pub(crate) fn matching_processes(
+        &self,
+        matches_process: impl Fn(&Process) -> bool,
+    ) -> Result<Vec<Process>> {
         let mut matches = Vec::new();
         for entry in fs::read_dir(&self.root)
             .with_context(|| format!("枚举失败：{}", self.root.display()))?
@@ -564,9 +587,7 @@ impl Proc {
             let Some(process) = self.process(pid)? else {
                 continue;
             };
-            let by_marker =
-                marker.is_some_and(|flag| process.has_arg(flag)) && !process.is_subprocess();
-            if by_marker || images.iter().any(|image| process.is_desktop(image)) {
+            if matches_process(&process) {
                 matches.push(process);
             }
         }

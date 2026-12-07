@@ -1,4 +1,4 @@
-//! 原版 Claude Desktop 的本地兼容服务：macOS / Windows 提供完整功能模式与 3p 网关，Linux 提供 3p 网关模式；
+//! 原版 Claude Desktop 的本地兼容服务：macOS / Windows / Linux 均支持录制版（1p）与本机版（3p）双模式；
 //! 负责运行时资源、代理进程、Profile 切换与启动 / 停止。上游、设置、听写服务由宿主提供（见 [`crate::host::Host`]）。
 
 #[cfg(test)]
@@ -20,16 +20,14 @@ use sha2::{Digest, Sha256};
 
 use crate::host::{Upstream, host};
 use crate::settings::ClaudeLocalSettings;
+mod full_mode;
 #[cfg(target_os = "linux")]
 mod linux;
-#[cfg(any(not(target_os = "linux"), test))]
-mod full_mode;
 #[cfg(not(target_os = "linux"))]
 use full_mode::desktop::{
     ca_trusted, executable, gracefully_close_desktop_pids, is_our_proxy, launch_original,
-    prepare_dictation, quit_claude_with_proxy, ready_port, reap_orphan_proxies, recorded_data_dir,
-    source_supported, spawn_detached, sync_model_compact_windows, terminate_pid, trust_ca,
-    untrust_ca,
+    prepare_dictation, quit_claude_with_proxy, ready_port, reap_orphan_proxies, source_supported,
+    spawn_detached, terminate_pid, trust_ca, untrust_ca,
 };
 #[cfg(windows)]
 use full_mode::desktop::{ca_trusted_machine, trust_ca_machine};
@@ -37,22 +35,26 @@ use full_mode::desktop::{ca_trusted_machine, trust_ca_machine};
 use full_mode::remove_managed_egress_config_libraries;
 #[cfg(test)]
 use full_mode::{
-    CONFIG_LIBRARY_BACKUP, EGRESS_CONFIG_ID, SWITCH_STATE_FILE, apply_code_dir,
-    apply_egress_proxy_config, apply_real_profile, apply_real_profile_one_p, ca_thumbprint,
-    claude_pids_on_proxy, desktop_config_paths, generate_ca, is_managed_egress_config_library,
-    local_launch_args, merge_legacy_full_code_dir, proxy_flag, recover_orphan_config_library,
-    set_node_proxy_environment, switch_state_path, sync_quick_write_preference,
-    via_launch_services, write_model_compact_windows,
+    CONFIG_LIBRARY_BACKUP, EGRESS_CONFIG_ID, SWITCH_STATE_FILE, apply_egress_proxy_config,
+    apply_real_profile, apply_real_profile_one_p, ca_thumbprint, claude_pids_on_proxy,
+    desktop_config_paths, generate_ca, is_managed_egress_config_library, merge_legacy_full_code_dir,
+    recover_orphan_config_library, set_node_proxy_environment, switch_state_path,
+    sync_quick_write_preference, via_launch_services, write_model_compact_windows,
+};
+#[cfg(any(target_os = "linux", test))]
+use full_mode::{apply_code_dir, ca_pem_path, local_launch_args, pem_to_der, proxy_flag};
+use full_mode::{
+    TEMPLATE_ASSETS, ca_ready, configure_full_mode_command, format_session_sync_report, prepare_ca,
+    remove_unlisted, run_launch_session_hooks, run_session_sync, sync_model_compact_windows,
+    template_versions,
 };
 #[cfg(any(not(target_os = "linux"), test))]
 use full_mode::{
-    TEMPLATE_ASSETS, ca_ready, has_managed_desktop, is_managed_gateway_library, prepare_ca,
-    processes_use_proxy, remove_unlisted, restore_real_profile, resume_port, template_versions,
-    unmanaged_desktop_pids,
+    has_managed_desktop, is_managed_gateway_library, processes_use_proxy, restore_real_profile,
+    resume_port, unmanaged_desktop_pids,
 };
 
 const HEALTH_PATH: &str = "/__codex_claude_local/health";
-#[cfg(not(target_os = "linux"))]
 const REMOTE_INFO_PATH: &str = "/__codex_claude_local/remote";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const START_TIMEOUT: Duration = Duration::from_secs(12);
@@ -74,7 +76,6 @@ fn try_lock_operation() -> Result<OperationGuard> {
         .map_err(|_| anyhow::anyhow!("另一项 Claude 本地服务操作正在进行"))
 }
 
-#[cfg(any(not(target_os = "linux"), test))]
 fn all_assets() -> impl Iterator<Item = &'static (&'static str, &'static [u8])> {
     GATEWAY_ASSETS
         .iter()
@@ -101,7 +102,6 @@ pub(crate) const GATEWAY_ASSETS: &[(&str, &[u8])] = &[
     ("responses.mjs", include_bytes!("../runtime/responses.mjs")),
 ];
 
-#[cfg(any(not(target_os = "linux"), test))]
 const FULL_MODE_ONLY_ASSETS: &[(&str, &[u8])] = &[
     (
         "page-shim.js",
@@ -209,6 +209,8 @@ pub struct ClaudeLocalStatus {
     pub port: Option<u16>,
     pub ca_ready: bool,
     pub ca_trusted: bool,
+    #[serde(default)]
+    pub ca_revocable: bool,
     pub ca_machine_supported: bool,
     pub ca_machine_trusted: bool,
     /// 内嵌的录制版本，新的在前；设置里的 `template` 为空时用第一个。
@@ -256,7 +258,6 @@ struct BackendRuntime {
     port: u16,
     instance_id: String,
     config_hash: String,
-    #[cfg(not(target_os = "linux"))]
     gateway_token: String,
     gateway_only: bool,
     platform: PlatformRuntime,
@@ -271,7 +272,6 @@ pub(crate) fn root_dir() -> PathBuf {
     host().state_dir().join("claude-local")
 }
 
-#[cfg(not(target_os = "linux"))]
 fn home_dir() -> PathBuf {
     crate::user_dirs::BaseDirs::new()
         .map(|base| base.home_dir().to_path_buf())
@@ -281,7 +281,7 @@ fn home_dir() -> PathBuf {
 /// 原版 Claude 本地模式支持的平台：macOS 与 Windows。
 #[cfg(not(target_os = "linux"))]
 fn platform_supported() -> bool {
-    crate::capabilities::FULL_MODE_PLATFORM
+    crate::capabilities::NATIVE_DESKTOP_PLATFORM
 }
 
 /// Windows 上解析 Claude.exe 要走 PowerShell 查 Appx 包，冷启动很慢（status 每 3 秒
@@ -346,19 +346,16 @@ pub fn private_dir(path: &Path) -> Result<()> {
 /// Desktop 左侧的会话列表存在真实 Claude profile 里，Codex++ 与 ClaudeMom 共用同一份；会话记录也必须共用，
 /// 否则在一个程序里建的会话到另一个里打不开（一直显示「此页面加载时间比平时更长」）。
 /// 所以放在两个程序的状态目录之外；拿不到家目录时退回各自状态目录里的旧位置。
-#[cfg(any(not(target_os = "linux"), test))]
 fn full_code_dir(root: &Path) -> PathBuf {
     shared_full_code_dir().unwrap_or_else(|| root.join("claude-code"))
 }
 
-#[cfg(any(not(target_os = "linux"), test))]
 fn shared_full_code_dir() -> Option<PathBuf> {
     crate::user_dirs::BaseDirs::new()
         .map(|dirs| dirs.home_dir().join(".claude-desktop-local").join("claude-code"))
 }
 
 /// 这次启动 Code 页签是否和命令行共用 `~/.claude`。
-#[cfg(not(target_os = "linux"))]
 fn code_share_home(config: &ClaudeLocalSettings) -> bool {
     config
         .code_share_home
@@ -366,7 +363,6 @@ fn code_share_home(config: &ClaudeLocalSettings) -> bool {
 }
 
 /// 完整功能模式的会话记录在哪些配置目录里找（会话同步用）：共用时就是 `~/.claude`。
-#[cfg(not(target_os = "linux"))]
 fn full_mode_code_dirs(root: &Path, config: &ClaudeLocalSettings) -> Vec<PathBuf> {
     let home = home_dir().join(".claude");
     if code_share_home(config) {
@@ -607,7 +603,6 @@ fn install_gateway_assets(root: &Path) -> Result<()> {
     write_assets(root, GATEWAY_ASSETS.iter())
 }
 
-#[cfg(any(not(target_os = "linux"), test))]
 fn install_assets(root: &Path) -> Result<()> {
     write_assets(root, all_assets())?;
     // 信任标记：代理据此确认旁边的 mock/ 是我们安装的内嵌模板（而非来路不明的数据）。
@@ -637,22 +632,54 @@ fn install_assets(root: &Path) -> Result<()> {
     Ok(())
 }
 
-// 这些探测命令只输出短状态；所有等待均有上限，避免系统工具卡住管理器。
-fn probe(command: &mut Command, timeout: Duration) -> Result<(bool, Vec<u8>)> {
+// certutil 的清单可能超过管道容量；在子进程退出前同时读取两条流。
+fn probe_reader(stream: impl Read + Send + 'static) -> std::sync::mpsc::Receiver<Result<Vec<u8>>> {
+    const LIMIT: u64 = 16 * 1024 * 1024;
+    let (send, recv) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let result = (|| {
+            let mut bytes = Vec::new();
+            stream.take(LIMIT + 1).read_to_end(&mut bytes)?;
+            ensure!(bytes.len() as u64 <= LIMIT, "检查命令输出超过 16 MiB");
+            Ok(bytes)
+        })();
+        let _ = send.send(result);
+    });
+    recv
+}
+
+fn probe_output(
+    command: &mut Command,
+    timeout: Duration,
+    capture_stderr: bool,
+) -> Result<(bool, Vec<u8>, Vec<u8>)> {
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(if capture_stderr {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .spawn()
         .context("无法运行 Claude 本地服务检查")?;
     let deadline = Instant::now() + timeout;
+    let stdout = probe_reader(child.stdout.take().expect("piped stdout"));
+    let stderr = child.stderr.take().map(probe_reader);
+    let receive = |reader: std::sync::mpsc::Receiver<Result<Vec<u8>>>| {
+        reader
+            .recv_timeout(
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .max(Duration::from_millis(200)),
+            )
+            .context("未能在时限内读取检查命令输出")?
+    };
     loop {
         if let Some(status) = child.try_wait()? {
-            let mut bytes = Vec::new();
-            if let Some(stdout) = child.stdout.take() {
-                stdout.take(64 * 1024).read_to_end(&mut bytes)?;
-            }
-            return Ok((status.success(), bytes));
+            let stdout = receive(stdout)?;
+            let stderr = stderr.map(receive).transpose()?.unwrap_or_default();
+            return Ok((status.success(), stdout, stderr));
         }
         if Instant::now() >= deadline {
             let _ = child.kill();
@@ -661,6 +688,11 @@ fn probe(command: &mut Command, timeout: Duration) -> Result<(bool, Vec<u8>)> {
         }
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+fn probe(command: &mut Command, timeout: Duration) -> Result<(bool, Vec<u8>)> {
+    let (ok, stdout, _) = probe_output(command, timeout, false)?;
+    Ok((ok, stdout))
 }
 
 #[cfg(any(target_os = "macos", windows))]
@@ -841,11 +873,7 @@ fn assets_digest() -> &'static str {
     static DIGEST: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     DIGEST.get_or_init(|| {
         let mut hasher = Sha256::new();
-        #[cfg(target_os = "linux")]
-        let assets = GATEWAY_ASSETS.iter();
-        #[cfg(not(target_os = "linux"))]
-        let assets = all_assets();
-        for (name, contents) in assets {
+        for (name, contents) in all_assets() {
             hasher.update(name.as_bytes());
             hasher.update((contents.len() as u64).to_le_bytes());
             hasher.update(contents);
@@ -1002,7 +1030,6 @@ fn validate_model(config: &mut ClaudeLocalSettings) -> Result<()> {
     Ok(())
 }
 
-#[cfg(any(not(target_os = "linux"), test))]
 fn validate_config(mut config: ClaudeLocalSettings) -> Result<ClaudeLocalSettings> {
     validate_model(&mut config)?;
     if config.force_background_mode {
@@ -1033,7 +1060,7 @@ fn resume_attached_proxy_locked(op: &OperationGuard) -> Result<Option<u16>> {
 
 #[cfg(not(target_os = "linux"))]
 fn resume_attached_proxy_locked(op: &OperationGuard) -> Result<Option<u16>> {
-    if !crate::capabilities::FULL_MODE_PLATFORM {
+    if !crate::capabilities::NATIVE_DESKTOP_PLATFORM {
         return Ok(None);
     }
     let config = host().load_config()?;
@@ -1105,13 +1132,6 @@ fn read_health(port: u16) -> Result<Value> {
 }
 
 /// 读取当前运行中本地服务的手机遥控配对信息（端口、一次性配对链接、在线环境与会话列表）。
-#[cfg(target_os = "linux")]
-pub fn remote_info() -> Result<Value> {
-    Ok(json!({ "enabled": false, "running": false }))
-}
-
-/// 读取当前运行中本地服务的手机遥控配对信息（端口、一次性配对链接、在线环境与会话列表）。
-#[cfg(not(target_os = "linux"))]
 pub fn remote_info() -> Result<Value> {
     let info = {
         let mut slot = runtime_slot()
@@ -1122,6 +1142,9 @@ pub fn remote_info() -> Result<Value> {
         };
         if runtime.child.try_wait().ok().flatten().is_some() {
             slot.take();
+            return Ok(json!({ "enabled": false, "running": false }));
+        }
+        if runtime.gateway_only {
             return Ok(json!({ "enabled": false, "running": false }));
         }
         (runtime.port, runtime.gateway_token.clone())
@@ -1186,10 +1209,12 @@ struct PlatformStatus {
     launch_hash: Option<String>,
     ready: bool,
     trusted: bool,
+    revocable: bool,
     machine_trusted: bool,
     dictation_ready: bool,
     templates: Vec<TemplateVersion>,
     warning: Option<String>,
+    one_p_block_reason: Option<String>,
 }
 
 #[cfg(target_os = "linux")]
@@ -1217,6 +1242,7 @@ fn collect_platform_status(
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
         .and_then(|value| value.get("configHash")?.as_str().map(str::to_owned));
     let ready = ca_ready(root);
+    let trusted = ca_trusted(root, config.cowork);
     #[cfg(windows)]
     let machine_trusted = ready && ca_trusted_machine(root);
     #[cfg(not(windows))]
@@ -1232,11 +1258,13 @@ fn collect_platform_status(
         local_process,
         launch_hash,
         ready,
-        trusted: ca_trusted(root, config.cowork),
+        trusted,
+        revocable: trusted,
         machine_trusted,
         dictation_ready: host().dictation_ready(config),
         templates: template_versions(),
         warning: None,
+        one_p_block_reason: None,
     })
 }
 
@@ -1299,17 +1327,17 @@ pub fn status_with_capabilities() -> Result<(ClaudeLocalStatus, crate::ClaudeLoc
         Some(problem)
     } else if config.enabled
         && !config.three_p_mode
-        && crate::capabilities::FULL_MODE_PLATFORM
+        && crate::capabilities::ONE_P_PLATFORM
         && !platform.trusted
     {
         Some("首次使用需要准备并信任本地证书".into())
     } else if config.enabled
         && config.voice_input
-        && crate::capabilities::FULL_MODE_PLATFORM
+        && crate::capabilities::NATIVE_DESKTOP_PLATFORM
         && !platform.dictation_ready
     {
         Some("本地听写尚未就绪，请在语音设置中启用 SenseVoice 并准备模型".into())
-    } else if crate::capabilities::FULL_MODE_PLATFORM {
+    } else if crate::capabilities::NATIVE_DESKTOP_PLATFORM {
         fs::read_to_string(root.join("compatibility-warning.txt"))
             .ok()
             .filter(|text| !text.is_empty())
@@ -1328,6 +1356,7 @@ pub fn status_with_capabilities() -> Result<(ClaudeLocalStatus, crate::ClaudeLoc
         port: runtime.map(|(port, _, _, _)| port),
         ca_ready: platform.ready,
         ca_trusted: platform.trusted,
+        ca_revocable: platform.revocable,
         ca_machine_supported: cfg!(windows),
         ca_machine_trusted: platform.machine_trusted,
         templates: platform.templates,
@@ -1341,8 +1370,11 @@ pub fn status_with_capabilities() -> Result<(ClaudeLocalStatus, crate::ClaudeLoc
         warning_is_upstream,
         needs_restart,
     };
-    let capabilities =
-        crate::capabilities::capabilities_with_profile(&status, platform.profile_blocked);
+    let capabilities = crate::capabilities::capabilities_with_profile(
+        &status,
+        platform.profile_blocked,
+        platform.one_p_block_reason,
+    );
     Ok((status, capabilities))
 }
 
@@ -1435,34 +1467,47 @@ fn reusable_backend_port(start_hash: &str, preferred_port: Option<u16>) -> Optio
     (hash == start_hash && preferred_port.is_none_or(|preferred| preferred == port)).then_some(port)
 }
 
-#[cfg(target_os = "linux")]
-fn prepare_backend_launch(_config: &ClaudeLocalSettings) -> Result<()> {
-    Ok(())
-}
-
-#[cfg(not(target_os = "linux"))]
 fn prepare_backend_launch(config: &ClaudeLocalSettings) -> Result<()> {
     // 本地听写的转写走宿主的听写服务（它写 dictation-helper.json 凭据），开着原生听写时先确保它在线。
+    #[cfg(not(target_os = "linux"))]
     if config.voice_input {
         host().prepare_dictation_service()?;
     }
-    // 注入计划在本地服务起来之前备好：页面一加载就要用。
-    crate::extensions::refresh_page_plan();
+    if !gateway_only(config.three_p_mode) {
+        // 注入计划在本地服务起来之前备好：页面一加载就要用。
+        crate::extensions::refresh_page_plan();
+    }
     Ok(())
 }
 
 #[cfg(target_os = "linux")]
 fn configure_backend_command(
     command: &mut Command,
-    _root: &Path,
-    _config: &ClaudeLocalSettings,
+    root: &Path,
+    config: &ClaudeLocalSettings,
     instance: uuid::Uuid,
     platform: &PlatformLaunch,
 ) {
     command
         .env_remove("NODE_OPTIONS")
-        .arg(linux::proxy_instance_flag(instance))
-        .env("CLAUDE_LOCAL_GATEWAY_CLIENT_TOKEN", &platform.client_token);
+        .arg(linux::proxy_instance_flag(instance));
+    if let Some(full) = &platform.full_mode {
+        configure_full_mode_command(
+            command,
+            root,
+            &host().state_dir(),
+            host().extension_host_receipt().as_deref(),
+            config,
+            &full.resources_dir,
+        );
+        command
+            .env("CLAUDE_LOCAL_CLIENT_TOKEN", &platform.client_token)
+            .env("XDG_CONFIG_HOME", &full.xdg_config_home);
+    } else {
+        command
+            .env_remove("CLAUDE_LOCAL_CLIENT_TOKEN")
+            .env("CLAUDE_LOCAL_GATEWAY_CLIENT_TOKEN", &platform.client_token);
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -1473,78 +1518,14 @@ fn configure_backend_command(
     _instance: uuid::Uuid,
     _platform: &PlatformLaunch,
 ) {
-    command
-        .env_remove("CLAUDE_LOCAL_GATEWAY_CLIENT_TOKEN")
-        .arg("--ca")
-        .arg(root.join("ca"))
-        .env("CODEX_PLUS_STATE_DIR", host().state_dir())
-        .env("CLAUDE_LOCAL_CACHE_DIR", root.join(".cache"))
-        .env("CLAUDE_LOCAL_WEB_I18N_DIR", root.join("catalogs"))
-        .env(
-            "CLAUDE_LOCAL_DESKTOP_RESOURCES",
-            desktop_resources(&source_app()),
-        )
-        .env("CLAUDE_LOCAL_STATE_FILE", root.join("conversations.json"))
-        .env("CLAUDE_LOCAL_LOCALIZATION", flag(config.localization))
-        .env(
-            "CLAUDE_LOCAL_BUILTIN_EXTENSIONS_DIR",
-            root.join(crate::extensions::BUILTIN_DIR),
-        )
-        .env("CLAUDE_LOCAL_EXTENSIONS_DIR", root.join("extensions"))
-        .env(
-            "CLAUDE_LOCAL_EXTENSIONS_STATE",
-            root.join("extensions.json"),
-        )
-        .env(
-            "CLAUDE_LOCAL_PAGE_PLAN",
-            root.join(crate::extensions::plan::PLAN_FILE),
-        )
-        .env(
-            "CLAUDE_LOCAL_PAGE_STATUS",
-            root.join(crate::extensions::STATUS_FILE),
-        )
-        .env("CLAUDE_LOCAL_VOICE_INPUT", flag(config.voice_input))
-        .env("CLAUDE_LOCAL_COMPUTER_USE", flag(config.computer_use))
-        .env("CLAUDE_LOCAL_BACKGROUND_MODE", flag(config.background_mode))
-        .env(
-            "CLAUDE_LOCAL_FORCE_BACKGROUND_MODE",
-            flag(config.force_background_mode),
-        )
-        .env("CLAUDE_LOCAL_QUICK_WRITE", flag(config.quick_write))
-        .env("CLAUDE_LOCAL_WATCH_RECORD", flag(config.watch_record))
-        .env("CLAUDE_LOCAL_SIMULATOR", flag(config.simulator))
-        .env("CLAUDE_LOCAL_ARTIFACT_APPS", flag(config.artifact_apps))
-        .env("CLAUDE_LOCAL_BUILTIN_BROWSER", flag(config.builtin_browser))
-        .env("CLAUDE_LOCAL_SIDE_SESSIONS", flag(config.side_sessions))
-        .env("CLAUDE_LOCAL_COWORK", flag(config.cowork))
-        .env("CLAUDE_LOCAL_HUB_HOME", flag(config.hub_home))
-        .env("CLAUDE_LOCAL_TEMPLATE", config.template.trim())
-        .env(
-            "CLAUDE_LOCAL_HIDE_UNROUTED_MODELS",
-            flag(config.hide_unrouted_models),
-        )
-        .env("CLAUDE_LOCAL_DISPLAY_NAME", config.effective_display_name())
-        .env("CLAUDE_LOCAL_EMAIL", config.effective_email())
-        .env("CLAUDE_LOCAL_PLAN", config.normalized_plan())
-        .env("CLAUDE_LOCAL_REMOTE_CONTROL", flag(config.remote_control))
-        .env(
-            "CLAUDE_LOCAL_REMOTE_HOST",
-            if config.remote_control_lan {
-                "0.0.0.0"
-            } else {
-                "127.0.0.1"
-            },
-        )
-        .env(
-            "CLAUDE_LOCAL_REMOTE_PORT",
-            config.remote_control_port.to_string(),
-        );
-    if let Some(dir) = recorded_data_dir() {
-        command.env("CLAUDE_LOCAL_RECORDED_DIR", dir);
-    }
-    if let Some(receipt) = host().extension_host_receipt() {
-        command.env("CLAUDE_LOCAL_EXT_HOST_RECEIPT", receipt);
-    }
+    configure_full_mode_command(
+        command,
+        root,
+        &host().state_dir(),
+        host().extension_host_receipt().as_deref(),
+        config,
+        &desktop_resources(&source_app()),
+    );
 }
 
 #[cfg(target_os = "linux")]
@@ -1656,6 +1637,10 @@ fn start_backend(
         .stderr(log);
     let mut child = command.spawn().context("无法启动 Claude 本地兼容服务")?;
     let stdin = child.stdin.take();
+    #[cfg(target_os = "linux")]
+    let gateway_token = launch.platform.client_token.clone();
+    #[cfg(not(target_os = "linux"))]
+    let gateway_token = upstream.token.clone();
     let started = wait_backend_ready(
         &mut child,
         &ready_file,
@@ -1677,8 +1662,7 @@ fn start_backend(
                 port,
                 instance_id: instance.to_string(),
                 config_hash: launch.start_hash,
-                #[cfg(not(target_os = "linux"))]
-                gateway_token: upstream.token.clone(),
+                gateway_token,
                 gateway_only,
                 platform,
             });
@@ -1749,10 +1733,10 @@ fn scrub_desktop_env(command: &mut Command) {
     }
 }
 
-/// Linux 的 Desktop 启动必须经过可恢复的 3p 事务。
+/// Linux 的 Desktop 启动必须经过可恢复的 Profile 事务。
 #[cfg(target_os = "linux")]
 pub fn launch_claude(_source: &Path, _configure: impl FnOnce(&mut Command)) -> Result<()> {
-    bail!("Linux 必须通过 3p Profile 事务启动 Claude Desktop")
+    bail!("Linux 必须通过 Profile 事务启动 Claude Desktop")
 }
 
 /// 宿主自己的启动方式（Codex++ 的 3p 模式）用：清掉会干扰 Electron / 内置 Claude Code 的继承变量，
@@ -1934,7 +1918,7 @@ pub fn perform_with_capabilities(
     action: &str,
 ) -> Result<(ClaudeLocalResult, crate::ClaudeLocalCapabilities)> {
     ensure!(
-        crate::capabilities::FULL_MODE_PLATFORM,
+        crate::capabilities::NATIVE_DESKTOP_PLATFORM,
         "原版 Claude 本地模式目前仅支持 macOS 和 Windows"
     );
     ensure!(
@@ -1998,21 +1982,8 @@ pub fn perform_with_capabilities(
             );
             let sets = profile_sets();
             let main = sets.first().context("无法定位 Claude 的 profile 目录")?;
-            let report = crate::session_sync::sync_sessions(
-                &main.three_p.join("claude-code-sessions"),
-                &[root.join("claude-code-3p"), home_dir().join(".claude")],
-                &main.data.join("claude-code-sessions"),
-                &full_mode_code_dirs(&root, &config),
-                &root.join("backups/session-sync"),
-            )?;
-            if !report.note.is_empty() {
-                report.note.clone()
-            } else {
-                format!(
-                    "已同步会话：3p→完整 {} 个，完整→3p {} 个，更新 {} 个，跳过已删除 {} 个。",
-                    report.to_full, report.to_three_p, report.updated, report.skipped_deleted
-                )
-            }
+            let report = run_session_sync(&root, &config, &main.three_p, &main.data)?;
+            format_session_sync_report(&report)
         }
         "launch" => {
             let (msg, summary) = launch_claude_under_lock(&op, &config, &root, &source)?;
@@ -2150,7 +2121,6 @@ fn launch_claude_under_lock(
     root: &Path,
     source: &Path,
 ) -> Result<(String, String)> {
-    let mut sync_summary = String::new();
     ensure!(
         source_supported(source),
         "未安装 Claude Desktop，请先安装官方应用"
@@ -2159,55 +2129,14 @@ fn launch_claude_under_lock(
         claude_processes()?.is_empty(),
         "Claude 正在运行，请先完全退出，再从这里启动以应用本地模式"
     );
-    if config.session_sync {
-        let sets = profile_sets();
-        let main = sets.first().context("无法定位 Claude 的 profile 目录")?;
-        match crate::session_sync::sync_sessions(
-            &main.three_p.join("claude-code-sessions"),
-            &[root.join("claude-code-3p"), home_dir().join(".claude")],
-            &main.data.join("claude-code-sessions"),
-            &full_mode_code_dirs(root, config),
-            &root.join("backups/session-sync"),
-        ) {
-            Ok(report) if report.to_full + report.to_three_p + report.updated > 0 => {
-                sync_summary = format!(
-                    "已同步会话：3p→完整 {} 个，完整→3p {} 个，更新 {} 个。",
-                    report.to_full, report.to_three_p, report.updated
-                );
-            }
-            Ok(_) => {}
-            Err(error) => {
-                let _ = crate::host::diagnostic(
-                    "claude_session_sync.launch_failed",
-                    serde_json::json!({"error": format!("{error:#}")}),
-                );
-            }
-        }
-    }
-    // 命令行建的会话登记进 Desktop 列表：从 Code 页签实际用的目录里找（共用时就是 ~/.claude）。
-    if config.enabled && config.import_cli_sessions {
-        let code_dir = if code_share_home(config) {
-            home_dir().join(".claude")
-        } else {
-            full_code_dir(root)
-        };
-        let sets = profile_sets();
-        if let Some(main) = sets.first() {
-            let sessions = crate::cli_import::full_mode_sessions_dir(&main.data);
-            match crate::cli_import::import_cli_sessions(&code_dir, &sessions) {
-                Ok(report) if report.imported > 0 => {
-                    sync_summary.push_str(&format!("已把 {} 个命令行会话加进会话列表。", report.imported));
-                }
-                Ok(_) => {}
-                Err(error) => {
-                    let _ = crate::host::diagnostic(
-                        "claude_local.import_cli_sessions_failed",
-                        serde_json::json!({"error": format!("{error:#}")}),
-                    );
-                }
-            }
-        }
-    }
+    let sets = profile_sets();
+    let sync_summary = if let Some(main) = sets.first() {
+        run_launch_session_hooks(root, config, &main.three_p, &main.data)
+    } else if config.session_sync {
+        bail!("无法定位 Claude 的 profile 目录");
+    } else {
+        String::new()
+    };
     let message = if config.enabled {
         install_assets(root)?;
         prepare_ca(root)?;

@@ -8,6 +8,7 @@ use serde::Serialize;
 use serde_json::Value;
 use std::collections::HashSet;
 use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 /// 完整功能模式的 mock 账号/组织（与 tools/claude-local/proxy.mjs 里的 ACCOUNT.id / ORG.uuid 一致）。
@@ -148,11 +149,58 @@ fn transcript_ids(meta: &Value) -> Vec<String> {
     ids
 }
 
-fn find_transcript(configs: &[PathBuf], escaped: &str, id: &str) -> Option<PathBuf> {
-    configs
-        .iter()
-        .map(|config| config.join("projects").join(escaped).join(format!("{id}.jsonl")))
-        .find(|path| path.is_file())
+fn find_transcript<'a>(
+    configs: impl IntoIterator<Item = &'a PathBuf>,
+    escaped: &str,
+    id: &str,
+) -> Option<(PathBuf, u64)> {
+    // jsonl 只追加：遍历全部候选目录取字节数最大的一份（跳过符号链接，同长保留先命中项），避免候选顺序变化漏掉旧目录里的后续消息。
+    let mut best: Option<(PathBuf, u64)> = None;
+    for config in configs {
+        let path = config
+            .join("projects")
+            .join(escaped)
+            .join(format!("{id}.jsonl"));
+        if let Ok(meta) = fs::symlink_metadata(&path)
+            && meta.is_file()
+        {
+            let len = meta.len();
+            if best.as_ref().is_none_or(|(_, best_len)| len > *best_len) {
+                best = Some((path, len));
+            }
+        }
+    }
+    best
+}
+
+/// 写入 transcript 备份，遇到同名文件顺延编号（`<id>.jsonl`、`<id>-2.jsonl`、...），绝不覆盖已有备份。
+fn write_transcript_backup(backup_dir: &Path, id: &str, bytes: &[u8]) -> Result<()> {
+    fs::create_dir_all(backup_dir)?;
+    let mut options = fs::File::options();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut seq = 1usize;
+    let (path, mut file) = loop {
+        let name = if seq == 1 {
+            format!("{id}.jsonl")
+        } else {
+            format!("{id}-{seq}.jsonl")
+        };
+        let path = backup_dir.join(name);
+        match options.open(&path) {
+            Ok(file) => break (path, file),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => seq += 1,
+            Err(err) => return Err(err.into()),
+        }
+    };
+    let result = file.write_all(bytes).and_then(|()| file.sync_all());
+    if let Err(err) = result {
+        drop(file);
+        let _ = fs::remove_file(&path);
+        return Err(err.into());
+    }
+    Ok(())
 }
 
 /// 把某条会话的 transcript 从源侧候选目录补到目标侧第一个 config 目录。
@@ -161,7 +209,7 @@ fn sync_transcripts(
     meta: &Value,
     source_configs: &[PathBuf],
     target_configs: &[PathBuf],
-    backup: &Path,
+    backup_run: &Path,
     report: &mut SyncReport,
 ) -> Result<()> {
     let Some(target) = target_configs.first() else {
@@ -174,24 +222,24 @@ fn sync_transcripts(
     let escaped = escape_cwd(cwd);
     for id in transcript_ids(meta) {
         let dst = target.join("projects").join(&escaped).join(format!("{id}.jsonl"));
-        let src = find_transcript(source_configs, &escaped, &id)
-            .or_else(|| find_transcript(target_configs, &escaped, &id));
-        match (src, dst.is_file()) {
-            (Some(src), false) => {
+        let src = find_transcript(source_configs.iter().chain(target_configs.iter()), &escaped, &id);
+        let dst_meta = fs::symlink_metadata(&dst).ok();
+        match (src, dst_meta) {
+            (Some((src, _)), None) => {
                 fs::create_dir_all(dst.parent().unwrap())?;
                 fs::copy(&src, &dst)?;
             }
-            (Some(src), true) => {
-                let src_bytes = fs::read(&src)?;
-                let dst_bytes = fs::read(&dst)?;
-                if src_bytes != dst_bytes && src_bytes.len() > dst_bytes.len() {
-                    let backup_dir = backup.join(backup_stamp()).join("transcripts");
-                    fs::create_dir_all(&backup_dir)?;
-                    fs::copy(&dst, backup_dir.join(format!("{id}.jsonl")))?;
-                    crate::fsutil::atomic_write(&dst, &src_bytes)?;
+            (Some((src, src_len)), Some(meta)) if meta.is_file() => {
+                if src != dst && src_len > meta.len() {
+                    let src_bytes = fs::read(&src)?;
+                    let dst_bytes = fs::read(&dst)?;
+                    if src_bytes != dst_bytes && src_bytes.len() > dst_bytes.len() {
+                        write_transcript_backup(&backup_run.join("transcripts"), &id, &dst_bytes)?;
+                        crate::fsutil::atomic_write(&dst, &src_bytes)?;
+                    }
                 }
             }
-            (None, exists) if !exists => {
+            (None, None) => {
                 report.missing_transcripts += 1;
                 let _ = crate::host::diagnostic(
                     "claude_session_sync.missing_transcript",
@@ -221,7 +269,7 @@ fn merge_dir(
     theirs: &Path,
     their_configs: &[PathBuf],
     tombstones: &HashSet<String>,
-    backup: &Path,
+    backup_run: &Path,
     report: &mut SyncReport,
     direction: &str,
 ) -> Result<()> {
@@ -255,7 +303,7 @@ fn merge_dir(
                     continue;
                 }
                 if freshness(&src) > freshness(&dst) {
-                    let backup_dir = backup.join(backup_stamp()).join(direction);
+                    let backup_dir = backup_run.join(direction);
                     fs::create_dir_all(&backup_dir)?;
                     fs::copy(&dst, backup_dir.join(format!("{LOCAL_PREFIX}{id}.json")))?;
                     crate::fsutil::atomic_write(&dst, &src_bytes)?;
@@ -265,7 +313,7 @@ fn merge_dir(
         }
         // 元数据到位后补 transcript（含之前同步过、当时没拷上的）。
         if let Ok(meta) = serde_json::from_slice::<Value>(&fs::read(&dst).unwrap_or_default()) {
-            sync_transcripts(&meta, mine_configs, their_configs, backup, report)?;
+            sync_transcripts(&meta, mine_configs, their_configs, backup_run, report)?;
         }
     }
     Ok(())
@@ -300,13 +348,14 @@ pub fn sync_sessions(
         .filter(|id| tombstones.contains(*id))
         .collect::<HashSet<_>>()
         .len();
+    let backup_run = backup_root.join(backup_stamp());
     merge_dir(
         &three_p,
         three_p_configs,
         &full,
         full_configs,
         &tombstones,
-        backup_root,
+        &backup_run,
         &mut report,
         "full",
     )?;
@@ -316,7 +365,7 @@ pub fn sync_sessions(
         &three_p,
         three_p_configs,
         &tombstones,
-        backup_root,
+        &backup_run,
         &mut report,
         "three-p",
     )?;
@@ -468,5 +517,137 @@ mod tests {
         let proxy = include_str!("../runtime/proxy.mjs");
         assert!(proxy.contains(FULL_ACCOUNT), "proxy.mjs 的 ACCOUNT.id 变了");
         assert!(proxy.contains(FULL_ORG), "proxy.mjs 的 ORG.uuid 变了");
+    }
+
+    #[test]
+    fn sync_picks_fuller_transcript_across_all_three_p_candidates() {
+        let temp = tempfile::tempdir().unwrap();
+        let t3 = temp.path().join("3p/sessions");
+        let tf = temp.path().join("full/sessions");
+        let c3_home = temp.path().join("home-claude");
+        let c3_legacy = temp.path().join("claude-code-3p");
+        let cf = vec![temp.path().join("full/claude-code")];
+        let backup = temp.path().join("backup");
+
+        seed(&t3, "a3p", "o3p", "s1", 10.0, "");
+        // 共享目录 ~/.claude 里有旧的 1 行副本，历史目录 claude-code-3p 里有完整的 2 行记录。
+        let stale_home = transcript(&c3_home, "s1", 1);
+        transcript(&c3_legacy, "s1", 2);
+
+        let report = sync_sessions(&t3, &[c3_home.clone(), c3_legacy], &tf, &cf, &backup).unwrap();
+        assert_eq!(report.to_full, 1);
+
+        let full_file = cf[0].join("projects/-Users-mac-Desktop-reclaude2api/cli-s1.jsonl");
+        assert_eq!(fs::read_to_string(&full_file).unwrap().lines().count(), 2);
+        assert_eq!(
+            fs::read_to_string(&stale_home).unwrap().lines().count(),
+            2,
+            "共享目录旧副本应被更完整的历史记录补齐，不能漏掉后续消息"
+        );
+        let backups: Vec<_> = fs::read_dir(&backup).unwrap().flatten().collect();
+        assert!(
+            backups
+                .iter()
+                .any(|e| e.path().join("transcripts/cli-s1.jsonl").is_file()),
+            "覆盖共享目录旧副本前应先备份"
+        );
+    }
+
+    #[test]
+    fn transcript_backups_never_clobber_across_both_sync_passes() {
+        let temp = tempfile::tempdir().unwrap();
+        let t3 = temp.path().join("3p/sessions");
+        let tf = temp.path().join("full/sessions");
+        let c3_home = temp.path().join("home-claude");
+        let c3_legacy = temp.path().join("claude-code-3p");
+        let cf_isolated = temp.path().join("full/claude-code");
+        let backup = temp.path().join("backup");
+
+        seed(&t3, "a3p", "o3p", "s1", 10.0, "");
+        seed(&tf, FULL_ACCOUNT, FULL_ORG, "s1", 10.0, "");
+
+        let write_raw = |config: &Path, body: &str| {
+            let file = config
+                .join("projects/-Users-mac-Desktop-reclaude2api")
+                .join("cli-s1.jsonl");
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(&file, body).unwrap();
+            file
+        };
+        let msg_a = "{\"role\":\"user\",\"text\":\"unique-1p-isolated-msg-A\"}\n";
+        let msg_b = "{\"role\":\"user\",\"text\":\"unique-3p-current-msg-B\"}\n";
+        let msg_c = "{\"role\":\"user\",\"text\":\"legacy-3p-longest-msg-C-part-1\"}\n{\"role\":\"assistant\",\"text\":\"legacy-3p-longest-msg-C-part-2\"}\n";
+        let isolated_file = write_raw(&cf_isolated, msg_a);
+        let current_3p_file = write_raw(&c3_home, msg_b);
+        write_raw(&c3_legacy, msg_c);
+
+        let three_p_configs = [c3_home.clone(), c3_legacy];
+        let full_configs = [cf_isolated, c3_home];
+        sync_sessions(&t3, &three_p_configs, &tf, &full_configs, &backup).unwrap();
+
+        assert_eq!(fs::read_to_string(&isolated_file).unwrap(), msg_c);
+        assert_eq!(fs::read_to_string(&current_3p_file).unwrap(), msg_c);
+
+        let stamped: Vec<_> = fs::read_dir(&backup).unwrap().flatten().collect();
+        assert_eq!(stamped.len(), 1);
+        let transcripts_dir = stamped[0].path().join("transcripts");
+        assert!(transcripts_dir.join("cli-s1.jsonl").is_file());
+        assert!(transcripts_dir.join("cli-s1-2.jsonl").is_file());
+        #[cfg(unix)]
+        for name in ["cli-s1.jsonl", "cli-s1-2.jsonl"] {
+            assert_eq!(
+                std::os::unix::fs::PermissionsExt::mode(
+                    &fs::metadata(transcripts_dir.join(name)).unwrap().permissions()
+                ) & 0o777,
+                0o600,
+            );
+        }
+
+        let backup_contents: Vec<String> = fs::read_dir(&transcripts_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| fs::read_to_string(e.path()).unwrap())
+            .collect();
+        assert_eq!(backup_contents.len(), 2);
+        assert!(
+            backup_contents.iter().any(|c| c == msg_a),
+            "1p 隔离目录原内容应完整保留在备份中"
+        );
+        assert!(
+            backup_contents.iter().any(|c| c == msg_b),
+            "3p 当前目录原内容应完整保留在备份中"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_skips_symlink_transcripts_and_shared_equal_length_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let t3 = temp.path().join("3p/sessions");
+        let tf = temp.path().join("full/sessions");
+        let shared = temp.path().join("home-claude");
+        let legacy = temp.path().join("legacy-3p");
+        let backup = temp.path().join("backup");
+
+        seed(&t3, "a3p", "o3p", "s1", 10.0, "");
+        seed(&tf, FULL_ACCOUNT, FULL_ORG, "s1", 10.0, "");
+
+        let shared_file = transcript(&shared, "s1", 2);
+        let outside = temp.path().join("outside.jsonl");
+        fs::write(&outside, "line1\nline2\nline3\nline4\n").unwrap();
+        let link_path = legacy
+            .join("projects/-Users-mac-Desktop-reclaude2api")
+            .join("cli-s1.jsonl");
+        fs::create_dir_all(link_path.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&outside, &link_path).unwrap();
+
+        let original = fs::read_to_string(&shared_file).unwrap();
+        sync_sessions(&t3, &[shared.clone(), legacy], &tf, &[shared], &backup).unwrap();
+
+        assert_eq!(fs::read_to_string(&shared_file).unwrap(), original);
+        assert!(
+            !backup.exists(),
+            "shared src==dst and symlink candidate must not copy or create backups"
+        );
     }
 }
