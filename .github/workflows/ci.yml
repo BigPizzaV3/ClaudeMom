@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        platform: [macos-latest, windows-latest, ubuntu-latest]
+        platform: [macos-latest, windows-latest, ubuntu-24.04]
     runs-on: ${{ matrix.platform }}
     steps:
       - uses: actions/checkout@v4
@@ -32,16 +32,16 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Linux Tauri 构建依赖
-        if: matrix.platform == 'ubuntu-latest'
+        if: matrix.platform == 'ubuntu-24.04'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev patchelf libssl-dev
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev patchelf libssl-dev libnss3-tools
 
       # sherpa-onnx-sys 把预编译库下到 target/sherpa-onnx-prebuilt/<包名>/lib，构建脚本只看 lib 目录在不在。
       # rust-cache 恢复出来的缓存里目录还在、库文件却没了：构建脚本不重新下载，链接时找不到 sherpa-onnx-c-api。
       # 库文件不在时删掉整个目录和 sherpa-onnx-sys 的构建记录（新旧两种 target 布局），让构建脚本重跑、重新下载。
       - name: sherpa-onnx 预编译库
-        if: matrix.platform != 'ubuntu-latest'
+        if: matrix.platform != 'ubuntu-24.04'
         shell: bash
         run: |
           if ! compgen -G "target/sherpa-onnx-prebuilt/*/lib/*sherpa-onnx-c-api*" > /dev/null; then
@@ -58,7 +58,7 @@ jobs:
           npm run vite:build
 
       - name: 验证 Linux 不依赖 sherpa-onnx
-        if: matrix.platform == 'ubuntu-latest'
+        if: matrix.platform == 'ubuntu-24.04'
         run: |
           tree=$(cargo tree -p claude-mom)
           if grep -i sherpa <<< "$tree"; then exit 1; fi
@@ -69,29 +69,63 @@ jobs:
         run: cargo test --workspace
 
       - name: Linux claude-local 全特性测试
-        if: matrix.platform == 'ubuntu-latest'
+        if: matrix.platform == 'ubuntu-24.04'
         run: cargo test -p claude-local --all-features
 
       - name: macOS / Windows claude-local 独立构建检查
-        if: matrix.platform != 'ubuntu-latest'
+        if: matrix.platform != 'ubuntu-24.04'
         run: cargo check -p claude-local --all-targets
 
       - name: 本地兼容服务（Node）测试
-        if: matrix.platform == 'macos-latest'
+        if: matrix.platform == 'macos-latest' || matrix.platform == 'ubuntu-24.04'
         working-directory: crates/claude-local/runtime
         run: |
           bash scripts/gen-ca.sh
           node --test --test-timeout=120000 managed.test.mjs proxy.test.mjs page-runtime.test.mjs ext-backend.test.mjs scripts/*.test.mjs
 
       - name: release 编译
-        if: matrix.platform != 'ubuntu-latest'
+        if: matrix.platform != 'ubuntu-24.04'
         run: cargo build --release -p claude-mom
 
       - name: Linux deb 打包验证
-        if: matrix.platform == 'ubuntu-latest'
+        if: matrix.platform == 'ubuntu-24.04'
         working-directory: apps/claude-mom
         run: |
           npm run tauri -- build --bundles deb
-          for package in ../../target/release/bundle/deb/*.deb; do
+          shopt -s nullglob
+          packages=(../../target/release/bundle/deb/*.deb)
+          test "${#packages[@]}" -ge 1
+          for package in "${packages[@]}"; do
             dpkg-deb --info "$package"
+            ls -lh "$package"
+            recommends=$(dpkg-deb --field "$package" Recommends)
+            grep -Fq "nodejs (>= 22)" <<< "$recommends"
+            grep -Fq "xdg-utils" <<< "$recommends"
+            grep -Fq "libnss3-tools" <<< "$recommends"
+            tmp=$(mktemp -d)
+            trap 'rm -rf "$tmp"' EXIT
+            dpkg-deb -x "$package" "$tmp"
+            bin="$tmp/usr/bin/claude-mom"
+            test -x "$bin"
+            cmp -s "$tmp/usr/share/doc/claude-mom/copyright" ../../LICENSE
+            libs=$(LC_ALL=C ldd "$bin")
+            if grep -F '=> not found' <<< "$libs" >&2; then
+              echo "Missing shared library in $package" >&2
+              exit 1
+            fi
+            if grep -iq sherpa <<< "$libs"; then
+              echo "Unexpected sherpa shared library linkage in $bin" >&2
+              exit 1
+            fi
+            rc=0
+            grep -aFiq "sherpa-onnx" "$bin" || rc=$?
+            if [ "$rc" -eq 0 ]; then
+              echo "Unexpected sherpa-onnx reference in $bin" >&2
+              exit 1
+            elif [ "$rc" -ne 1 ]; then
+              echo "Failed to inspect $bin for sherpa-onnx (grep exit $rc)" >&2
+              exit 1
+            fi
+            rm -rf "$tmp"
+            trap - EXIT
           done

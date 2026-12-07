@@ -16,11 +16,11 @@
     "targets": ["deb"],
     "createUpdaterArtifacts": false,
     "category": "Utility",
-    "shortDescription": "Local 3p inference gateway for Claude Desktop",
-    "longDescription": "Connects the official Claude Desktop for Linux in third-party (3p) mode to an Anthropic Messages or OpenAI Responses upstream through a local inference gateway. Requires Node.js 22 or later.",
+    "shortDescription": "Local compatibility proxy and gateway for Claude Desktop",
+    "longDescription": "Connects the official Claude Desktop for Linux to an Anthropic Messages or OpenAI Responses upstream in recorded full mode (1p) or third-party gateway mode (3p), with localization, extensions, session sync, and remote control. Requires Node.js 22 or later; local certificate trust in 1p mode uses certutil from libnss3-tools.",
     "linux": {
       "deb": {
-        "recommends": ["nodejs (>= 22)", "xdg-utils"],
+        "recommends": ["nodejs (>= 22)", "xdg-utils", "libnss3-tools"],
         "files": {
           "/usr/share/doc/claude-mom/copyright": "../../../LICENSE"
         }
