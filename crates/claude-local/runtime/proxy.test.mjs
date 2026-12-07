@@ -1420,7 +1420,7 @@ test("frame type catalog and plugin registry return validated list shapes", asyn
   const types = await request("/api/frame/types", { host: "claude.ai" });
   assert.equal(types.status, 200);
   assert.ok(Array.isArray(types.body.types));
-  assert.deepEqual(types.body.types.map((t) => t.name), ["design", "slides", "docs"]);
+  assert.deepEqual(types.body.types.map((t) => t.name), ["design", "slides", "docs", "design_system"]);
   const registry = await request("/api/organizations/local/plugins/registry", { host: "claude.ai" });
   assert.equal(registry.status, 200);
   assert.deepEqual(registry.body.data, []);
