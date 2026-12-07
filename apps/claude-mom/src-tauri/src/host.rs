@@ -152,13 +152,12 @@ fn effective_settings(
         .map(serde_json::from_value)
         .transpose()?
         .unwrap_or_default();
-    // macOS / Windows 支持录制版和 3p 模式，Linux 固定使用 3p 网关。
+    // macOS / Windows / Linux 均支持录制版（1p）和本机版（3p）模式。
     config.enabled = true;
     #[cfg(target_os = "linux")]
     claude_local::normalize_linux_settings(&mut config);
     // 会话同步默认开：平时在普通 Claude / 3p 模式建的会话记录在 ~/.claude，完整功能模式用独立目录，
     // 不同步的话左侧列表里的会话全显示「在磁盘上未找到会话」。用户关掉过就尊重。
-    #[cfg(not(target_os = "linux"))]
     if stored.and_then(|value| value.get("sessionSync")).is_none() {
         config.session_sync = true;
     }
@@ -230,37 +229,90 @@ mod tests {
 
     #[test]
     fn saving_unrelated_settings_keeps_stored_platform_fields() {
-        assert!(!effective_settings(None, true).unwrap().session_sync);
+        let fresh = effective_settings(None, true).unwrap();
+        assert!(!fresh.three_p_mode);
+        assert!(fresh.session_sync);
+        assert!(fresh.localization);
+        assert_eq!(fresh.code_share_home, Some(true));
+        assert!(
+            !fresh.voice_input
+                && !fresh.cowork
+                && !fresh.computer_use
+                && !fresh.background_mode
+                && !fresh.force_background_mode
+                && !fresh.auto_takeover
+                && !fresh.quick_write
+                && !fresh.watch_record
+                && !fresh.simulator
+                && !fresh.artifact_apps
+                && !fresh.builtin_browser
+                && !fresh.side_sessions
+        );
+
         let original = serde_json::json!({
-            "threePMode": false, "sessionSync":true,"localization": true, "voiceInput": true, "cowork": true, "computerUse": true,
-            "backgroundMode": true, "forceBackgroundMode": true,
-            "quickWrite": true, "watchRecord": true, "simulator": true, "artifactApps": true, "builtinBrowser": true, "sideSessions": true,
-            "remoteControl": true, "remoteControlLan": true, "remoteControlPort": 8787, "autoTakeover": true,
+            "threePMode": false,
+            "sessionSync": true,
+            "localization": true,
+            "voiceInput": true,
+            "cowork": true,
+            "computerUse": true,
+            "backgroundMode": true,
+            "forceBackgroundMode": true,
+            "quickWrite": true,
+            "watchRecord": true,
+            "simulator": true,
+            "artifactApps": true,
+            "builtinBrowser": true,
+            "sideSessions": true,
+            "remoteControl": true,
+            "remoteControlLan": true,
+            "remoteControlPort": 8787,
+            "autoTakeover": true,
+            "template": "a4ced7f85b",
+            "displayName": "Ada",
+            "email": "ada@example.com",
+            "plan": "pro",
             "futureSetting": [1, 2],
         });
         let mut effective = effective_settings(Some(&original), true).unwrap();
-        assert!(effective.three_p_mode);
-        assert!(!effective.localization);
-        assert!(!effective.voice_input && !effective.cowork);
-        assert!(!effective.session_sync);
+        assert!(!effective.three_p_mode);
+        assert!(effective.localization);
+        assert!(effective.session_sync);
+        assert!(effective.builtin_browser && effective.side_sessions);
         assert!(
-            !effective.quick_write
+            effective.remote_control
+                && effective.remote_control_lan
+                && effective.remote_control_port == 8787
+        );
+        assert_eq!(effective.template, "a4ced7f85b");
+        assert_eq!(effective.display_name, "Ada");
+        assert_eq!(effective.email, "ada@example.com");
+        assert_eq!(effective.plan, "pro");
+        assert!(
+            !effective.voice_input
+                && !effective.cowork
+                && !effective.computer_use
+                && !effective.background_mode
+                && !effective.force_background_mode
+                && !effective.auto_takeover
+                && !effective.quick_write
                 && !effective.watch_record
                 && !effective.simulator
                 && !effective.artifact_apps
-                && !effective.builtin_browser
-                && !effective.side_sessions
         );
-        assert!(
-            !effective.remote_control
-                && !effective.remote_control_lan
-                && effective.remote_control_port == 0
-                && !effective.auto_takeover
-        );
+
+        effective.three_p_mode = true;
         effective.list_all_models = true;
+        effective.remote_control_port = 9001;
+        effective.builtin_browser = false;
+        effective.side_sessions = false;
         let stored = merge_linux_settings(Some(&original), &effective, true).unwrap();
         let mut expected = original;
+        expected["threePMode"] = serde_json::json!(true);
         expected["listAllModels"] = serde_json::json!(true);
+        expected["remoteControlPort"] = serde_json::json!(9001);
+        expected["builtinBrowser"] = serde_json::json!(false);
+        expected["sideSessions"] = serde_json::json!(false);
         assert_eq!(stored, expected);
         let reloaded = effective_settings(Some(&stored), true).unwrap();
         assert_eq!(reloaded, effective);

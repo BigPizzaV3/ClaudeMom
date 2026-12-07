@@ -63,7 +63,7 @@ export type ClaudeConfig = {
   sessionSync?: boolean;
   listAllModels?: boolean;
   hideUnroutedModels?: boolean;
-  /** Code 页签是否和命令行共用 ~/.claude。 */
+  /** 录制版的 Code 页签是否和命令行共用 ~/.claude。 */
   codeShareHome?: boolean;
   /** 启动前把命令行建的会话加进 Desktop 的会话列表。 */
   importCliSessions?: boolean;
@@ -169,7 +169,7 @@ export function extensionRuntimeNote(item: ExtensionInfo): { tone: "ok" | "error
   if (item.format !== "codexpp" || !item.enabled || item.error) return null;
   const runtime = item.runtime;
   if (!runtime || runtime.status === "pending" || runtime.status === "loading") {
-    return { tone: "muted", text: "还没在 Claude 页面里运行过：刷新 Claude 页面后生效" };
+    return { tone: "muted", text: "还没在 Claude 页面里运行过" };
   }
   const firstLine = (text: string) => text.split("\n")[0].slice(0, 300);
   if (runtime.status === "failed") return { tone: "error", text: `加载失败：${firstLine(runtime.error) || "脚本没有执行"}` };
@@ -280,10 +280,15 @@ export type ClaudeCapabilities = {
   supportsExtensions: boolean;
   supportsLocalization: boolean;
   supportsDictation: boolean;
+  supportsNativeDesktop: boolean;
   canLaunchThreeP: boolean;
+  threePBlockReason?: string | null;
+  canLaunchOneP?: boolean;
+  onePBlockReason?: string | null;
 };
 
 export const LINUX_MODE_LABEL = "Linux 本机版（3p 模式）";
+export const LINUX_ONE_P_MODE_LABEL = "Linux 录制版（1p 模式）";
 
 export type ClaudeStatus = {
   capabilities?: ClaudeCapabilities;
@@ -298,6 +303,7 @@ export type ClaudeStatus = {
   port?: number | null;
   caReady: boolean;
   caTrusted: boolean;
+  caRevocable?: boolean;
   caMachineSupported: boolean;
   caMachineTrusted: boolean;
   /** 内嵌的录制版本，新的在前。builtAt 是该版本前端的构建时间（秒）。 */
@@ -372,43 +378,74 @@ export function platformForStatus(hostPlatform: string | undefined, status: Clau
   return hostPlatform ?? status?.capabilities?.platform;
 }
 
-/** 宿主是否支持完整 1p 登录模式：仅在状态能力或宿主平台已确认支持时返回 true，避免 Linux 首帧闪烁。 */
+/** 宿主是否支持完整 1p 登录模式：仅在状态能力或宿主平台已确认支持时返回 true，避免首帧闪烁。 */
 export function supportsOneP(platform: string | undefined, status: ClaudeStatus | null): boolean {
   if (status?.capabilities) return status.capabilities.supportsOneP;
-  return platform !== undefined && platform !== "linux";
+  return platform === "macos" || platform === "windows" || platform === "linux";
 }
 
-/** 底栏与侧栏的运行模式标签：平台与状态能力均未就绪时留空，避免首帧闪出错误模式。 */
+/** 底栏与侧栏的运行模式标签：等平台和状态都就绪后再显示。 */
 export function sideModeLabel(platform: string | undefined, status: ClaudeStatus | null): string {
-  if (platform === undefined && !status?.capabilities) return "";
+  if (!status) return "";
+  const resolved = platform ?? status.capabilities?.platform;
+  if (resolved === undefined) return "";
+  if (resolved === "linux") {
+    return !supportsOneP(platform, status) || status.config.threePMode ? LINUX_MODE_LABEL : LINUX_ONE_P_MODE_LABEL;
+  }
   if (!supportsOneP(platform, status)) return LINUX_MODE_LABEL;
-  return status?.config.threePMode ? "本机版（3P）" : "录制版（登录模式）";
+  return status.config.threePMode ? "本机版（3P）" : "录制版（登录模式）";
 }
 
-/** 已开启的 1p/18.x 桌面能力数：Linux 3p 下恒为 0。 */
-export function countUnlockedCapabilities(config: ClaudeConfig | undefined, fullMode = true): number {
-  if (!config || !fullMode) return 0;
+export type SettingsVisibility = {
+  fullMode: boolean;
+  recordedMode: boolean;
+  capabilitiesTab: boolean;
+  localization: boolean;
+  voice: boolean;
+  nativeDesktop: boolean;
+  desktopBehavior: boolean;
+  remoteControl: boolean;
+  sessions: boolean;
+  accountAppearance: boolean;
+  certificates: boolean;
+};
+
+/** 已开启的 1p/18.x 桌面能力数：按平台与模式可见性仅统计当前平台支持的能力。 */
+export function countUnlockedCapabilities(
+  config: ClaudeConfig | undefined,
+  vis: boolean | Pick<SettingsVisibility, "fullMode" | "localization" | "voice" | "nativeDesktop" | "remoteControl"> = true,
+): number {
+  if (!config) return 0;
+  const resolved = typeof vis === "boolean"
+    ? { fullMode: vis, localization: vis, voice: vis, nativeDesktop: vis, remoteControl: vis }
+    : vis;
+  if (!resolved.fullMode) return 0;
+  const threeP = Boolean(config.threePMode);
   const flags = [
-    config.localization && !config.threePMode,
-    config.voiceInput && !config.threePMode,
-    (config.cowork ?? true) && !config.threePMode,
-    (config.hubHome ?? true) && !config.threePMode,
-    config.computerUse,
-    config.quickWrite === true,
-    config.simulator === true,
-    config.artifactApps === true,
-    config.builtinBrowser === true,
-    config.sideSessions === true,
-    config.remoteControl === true,
+    resolved.localization && config.localization && !threeP,
+    resolved.voice && config.voiceInput && !threeP,
+    resolved.nativeDesktop && (config.cowork ?? true) && !threeP,
+    (config.hubHome ?? true) && !threeP,
+    resolved.nativeDesktop && config.computerUse,
+    resolved.nativeDesktop && config.quickWrite === true,
+    resolved.nativeDesktop && config.simulator === true,
+    resolved.nativeDesktop && config.artifactApps === true,
+    (resolved.nativeDesktop || !threeP) && config.builtinBrowser === true,
+    (resolved.nativeDesktop || !threeP) && config.sideSessions === true,
+    resolved.remoteControl && config.remoteControl === true,
   ];
   return flags.filter(Boolean).length;
 }
 
-/** 状态暂不可读时仍可按宿主平台打开扩展页。 */
+const EXTENSIONS_UNSUPPORTED_HINT = "当前模式使用 Claude 自带的界面，不加载 ClaudeMom 扩展。";
+
+/** 扩展页以能力字段为准；状态暂不可读时按已支持的桌面平台放行。 */
 export function extensionsPage(platform: string | undefined, supportsExtensions?: boolean) {
-  if (!platform && supportsExtensions === undefined) return { kind: "loading" } as const;
-  if (supportsExtensions ?? (platform === "macos" || platform === "windows")) return { kind: "manager" } as const;
-  return { kind: "notice", hint: "Linux 的 3p 模式使用 Claude 自带的界面，不加载 ClaudeMom 扩展。" } as const;
+  if (supportsExtensions === false) return { kind: "notice", hint: EXTENSIONS_UNSUPPORTED_HINT } as const;
+  if (supportsExtensions === true || platform === "macos" || platform === "windows" || platform === "linux") {
+    return { kind: "manager" } as const;
+  }
+  return platform ? { kind: "notice", hint: EXTENSIONS_UNSUPPORTED_HINT } as const : { kind: "loading" } as const;
 }
 
 /** 仅在编入本地听写时显示语音设置。 */
@@ -416,29 +453,78 @@ export function showVoiceSettings(status: ClaudeStatus): boolean {
   return status.capabilities?.supportsDictation ?? true;
 }
 
-/** Claude 设置页与能力页各区块可见性：Linux 3p 不展示能力页、完整模式、录制模板、自动接管、会话同步、模拟账号与证书选项；语音设置跟随本地听写支持状态。 */
-export function settingsVisibility(status: ClaudeStatus) {
-  const fullMode = status.capabilities?.supportsOneP ?? true;
+/** 是否监听后台自动接管事件（仅 macOS / Windows 原生桌面平台支持）。 */
+export function listenAutoTakeover(platform: string | undefined, status: ClaudeStatus | null): boolean {
+  if (!platform) return false;
+  const fullMode = status?.capabilities?.supportsOneP ?? true;
+  const nativeDesktop = status?.capabilities?.supportsNativeDesktop ?? (platform !== "linux");
+  return fullMode && nativeDesktop;
+}
+
+/** Claude 设置页与能力页各区块可见性：按平台能力门控，避免隐藏不完整时留下空卡片。 */
+export function settingsVisibility(status: ClaudeStatus): SettingsVisibility {
+  const caps = status.capabilities;
+  const fullMode = caps?.supportsOneP ?? true;
   const recordedMode = fullMode && !status.config.threePMode;
+  const nativeDesktop = fullMode && (caps?.supportsNativeDesktop ?? true);
   return {
     fullMode,
     recordedMode,
     capabilitiesTab: fullMode,
+    localization: caps?.supportsLocalization ?? fullMode,
     voice: showVoiceSettings(status),
-    desktopBehavior: fullMode,
+    nativeDesktop,
+    // macOS / Windows 始终显示（含自动接管、开机自启、命令行会话、模型过滤）；
+    // Linux 仅在录制版（1p）显示（命令行会话、模型过滤），3p 下隐藏整张卡片避免空卡片。
+    desktopBehavior: fullMode && (nativeDesktop || recordedMode),
+    // macOS / Windows 3p 仍运行完整代理，保留手机遥控；仅 Linux 3p 走 gatewayOnly 时隐藏。
+    remoteControl: fullMode && (nativeDesktop || recordedMode),
     sessions: fullMode,
-    accountAppearance: fullMode,
+    accountAppearance: fullMode && (nativeDesktop || recordedMode),
     certificates: fullMode,
   };
 }
 
-/** 检查启动所需的环境与 Profile 归属。 */
+/** 本地根证书状态与按钮显示；旧证书库仍信任时允许单独撤销或重新信任。 */
+export function localCaControls(status: Pick<ClaudeStatus, "caReady" | "caTrusted" | "caRevocable">) {
+  const revocable = Boolean(status.caRevocable);
+  let label = status.caReady ? "证书未信任" : "证书未准备";
+  if (status.caTrusted) label = "证书已信任";
+  else if (revocable) label = status.caReady ? "旧证书库仍信任" : "本地证书不完整，仍可取消信任";
+  return {
+    label,
+    showPrepare: !status.caReady,
+    showTrust: !status.caTrusted,
+    showUntrust: status.caTrusted || revocable,
+  };
+}
+
+function launchGate(status: ClaudeStatus): { threeP: boolean; ready: boolean; reason?: string } {
+  const caps = status.capabilities;
+  const threeP = Boolean(status.config.threePMode) || caps?.supportsOneP === false;
+  if (!caps) return { threeP, ready: status.caTrusted || threeP };
+  if (threeP) return { threeP, ready: caps.canLaunchThreeP, reason: caps.threePBlockReason || undefined };
+  return {
+    threeP,
+    ready: (caps.canLaunchOneP ?? true) && status.caTrusted,
+    reason: caps.onePBlockReason || undefined,
+  };
+}
+
+/** 检查启动所需的环境、证书信任与 Profile 归属。 */
 export function desktopLaunchReady(status: ClaudeStatus | null): boolean {
   if (!status?.supported || !status.nodeAvailable) return false;
-  const caps = status.capabilities;
-  if (status.pendingProfileRestore || caps?.profileBlocked) return false;
-  if (caps && (!caps.supportsOneP || status.config.threePMode)) return caps.canLaunchThreeP;
-  return status.caTrusted || Boolean(status.config.threePMode);
+  if (status.pendingProfileRestore || status.capabilities?.profileBlocked) return false;
+  return launchGate(status).ready;
+}
+
+/** 启动按钮禁用时的提示文案。 */
+export function launchBlockReason(status: ClaudeStatus | null): string | undefined {
+  if (!status) return undefined;
+  if (status.capabilities?.profileBlocked) return "Claude 配置正被占用或暂不可用";
+  if (status.claudeRunning) return "先完全退出 Claude 再启动";
+  const gate = launchGate(status);
+  return gate.ready ? undefined : gate.reason;
 }
 
 /** 顶部状态条：一句话 + 色调。 */
@@ -458,23 +544,42 @@ export function claudeState(status: ClaudeStatus | null, busy: string | null): {
   return { text: "未启动", tone: "off" };
 }
 
-/** 引导项已经提示缺少上游时，不再重复同一原因；保留独立的 Linux 诊断。 */
+const TRUST_STEP_TEXT = "首次使用需要信任本地证书";
+const TRUST_WARNING_TEXT = "首次使用需要准备并信任本地证书";
+
+/** 引导项已经提示同一原因时不再重复；保留独立的 Profile / 安装诊断。 */
 export function showStatusWarning(status: ClaudeStatus | null, steps: ReadonlyArray<{ id: string }>): boolean {
   if (!status?.warning) return false;
   if (!steps.length) return true;
-  return status.capabilities?.supportsOneP === false &&
-    !(status.warningIsUpstream && steps.some((step) => step.id === "upstream"));
+  if (status.warningIsUpstream && steps.some((step) => step.id === "upstream")) return false;
+  if (status.warning === TRUST_WARNING_TEXT && steps.some((step) => step.id === "trust")) return false;
+  if (status.capabilities?.platform === "linux" || status.capabilities?.supportsOneP === false) return true;
+  return Boolean(status.capabilities?.profileBlocked || status.pendingProfileRestore);
 }
 
 /** 启动前还差什么：按顺序列出，界面逐条给按钮。 */
-export function setupSteps(status: ClaudeStatus | null, active: UpstreamProfile | null): Array<{ id: "upstream" | "node" | "trust"; text: string }> {
+export function setupSteps(status: ClaudeStatus | null, active: UpstreamProfile | null): Array<{ id: "upstream" | "node" | "trust" | "block"; text: string }> {
   // 没认出 Claude 时其它缺项照样列出：顶栏只说「需要先安装」，Node 这类缺项不能被它盖住（#46）。
   if (!status) return [];
-  const steps: Array<{ id: "upstream" | "node" | "trust"; text: string }> = [];
+  const steps: Array<{ id: "upstream" | "node" | "trust" | "block"; text: string }> = [];
   if (!active || profileProblem(active)) steps.push({ id: "upstream", text: "先添加一组上游并选好默认模型" });
   if (!status.nodeAvailable) steps.push({ id: "node", text: "需要 Node.js（支持 fetch 与 WebSocket 的版本）" });
+  const gate = launchGate(status);
   // 第三方模式下 Claude 不经代理，不需要信任本地证书。
-  if ((status.capabilities?.supportsOneP ?? true) && !status.caTrusted && !status.config.threePMode) steps.push({ id: "trust", text: "首次使用需要信任本地证书" });
+  if (!gate.threeP && !status.caTrusted) steps.push({ id: "trust", text: TRUST_STEP_TEXT });
+  if (
+    !gate.ready
+    && gate.reason
+    && status.supported
+    && status.nodeAvailable
+    && !status.capabilities?.profileBlocked
+    && !status.pendingProfileRestore
+    && gate.reason !== TRUST_STEP_TEXT
+    && gate.reason !== status.warning
+    && !(gate.reason.includes("app.asar") && status.warning?.includes("app.asar"))
+  ) {
+    steps.push({ id: "block", text: gate.reason });
+  }
   return steps;
 }
 

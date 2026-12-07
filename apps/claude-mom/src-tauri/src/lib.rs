@@ -1,4 +1,4 @@
-//! ClaudeMom：将原版 Claude Desktop 接入自配上游。Linux 使用 3p 网关，macOS / Windows 也可使用完整功能模式。
+//! ClaudeMom：将原版 Claude Desktop 接入自配上游，macOS / Windows / Linux 均支持录制版（1p）与本机版（3p）双模式。
 
 #[cfg_attr(not(target_os = "macos"), allow(unused_imports))]
 #[cfg_attr(target_os = "linux", allow(dead_code))]

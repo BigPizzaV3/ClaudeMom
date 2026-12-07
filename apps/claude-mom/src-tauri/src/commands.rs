@@ -339,10 +339,25 @@ fn extensions_payload() -> ExtensionsPayload {
     ExtensionsPayload { extensions: claude_local::extensions::list() }
 }
 
-#[cfg(target_os = "linux")]
-const REFRESH_HINT: &str = "Linux 3p 模式不加载扩展。";
-#[cfg(not(target_os = "linux"))]
 const REFRESH_HINT: &str = "刷新 Claude 页面（Cmd/Ctrl+R）生效。";
+const RECORDED_NEXT_HINT: &str = "下次打开录制版时生效。";
+
+fn extension_effect_hint_for(three_p_mode: bool) -> &'static str {
+    if three_p_mode {
+        RECORDED_NEXT_HINT
+    } else {
+        REFRESH_HINT
+    }
+}
+
+fn extension_effect_hint() -> &'static str {
+    use claude_local::Host;
+    extension_effect_hint_for(
+        crate::host::ClaudeMomHost
+            .load_config()
+            .is_ok_and(|config| config.three_p_mode),
+    )
+}
 
 #[tauri::command]
 pub fn claude_local_extensions() -> CommandResult<ExtensionsPayload> {
@@ -354,7 +369,8 @@ pub fn claude_local_extension_enable(id: String, enabled: bool) -> CommandResult
     match claude_local::extensions::set_enabled(&id, enabled) {
         Ok(extensions) => {
             let name = extensions.iter().find(|item| item.id == id).map_or(id.as_str(), |item| item.name.as_str());
-            let message = format!("已{}「{name}」，{REFRESH_HINT}", if enabled { "启用" } else { "停用" });
+            let hint = extension_effect_hint();
+            let message = format!("已{}「{name}」，{hint}", if enabled { "启用" } else { "停用" });
             ok(&message, ExtensionsPayload { extensions })
         }
         Err(error) => failed(&format!("{error:#}"), extensions_payload()),
@@ -367,15 +383,10 @@ pub async fn claude_local_extension_import(path: String) -> CommandResult<Extens
     match result {
         Ok(Ok(imported)) => {
             let manifest = &imported.manifest;
+            let hint = extension_effect_hint();
             let message = match imported.replaced {
-                Some(old) => format!("已把「{}」从 {old} 更新到 {}。{REFRESH_HINT}", manifest.name, manifest.version),
-                #[cfg(target_os = "linux")]
-                None => format!(
-                    "已导入「{}」{}。{REFRESH_HINT}",
-                    manifest.name, manifest.version
-                ),
-                #[cfg(not(target_os = "linux"))]
-                None => format!("已导入「{}」{}，打开开关后{REFRESH_HINT}", manifest.name, manifest.version),
+                Some(old) => format!("已把「{}」从 {old} 更新到 {}。{hint}", manifest.name, manifest.version),
+                None => format!("已导入「{}」{}，打开开关后{hint}", manifest.name, manifest.version),
             };
             ok(&message, extensions_payload())
         }
@@ -387,7 +398,7 @@ pub async fn claude_local_extension_import(path: String) -> CommandResult<Extens
 #[tauri::command]
 pub fn claude_local_extension_remove(id: String) -> CommandResult<ExtensionsPayload> {
     match claude_local::extensions::remove(&id) {
-        Ok(name) => ok(&format!("已删除「{name}」，{REFRESH_HINT}"), extensions_payload()),
+        Ok(name) => ok(&format!("已删除「{name}」，{}", extension_effect_hint()), extensions_payload()),
         Err(error) => failed(&format!("{error:#}"), extensions_payload()),
     }
 }
@@ -398,7 +409,7 @@ pub fn claude_local_extension_config(id: String, values: serde_json::Map<String,
     match claude_local::extensions::set_config(&id, &values) {
         Ok(extensions) => {
             let name = extensions.iter().find(|item| item.id == id).map_or(id.as_str(), |item| item.name.as_str());
-            ok(&format!("已保存「{name}」的设置，{REFRESH_HINT}"), ExtensionsPayload { extensions })
+            ok(&format!("已保存「{name}」的设置，{}", extension_effect_hint()), ExtensionsPayload { extensions })
         }
         Err(error) => failed(&format!("{error:#}"), extensions_payload()),
     }
@@ -431,10 +442,11 @@ pub async fn claude_local_extension_install(entry: crate::market::MarketEntry) -
     match crate::market::install(&entry).await {
         Ok(imported) => {
             let manifest = &imported.manifest;
+            let hint = extension_effect_hint();
             let message = match imported.replaced {
-                Some(old) => format!("已把「{}」从 {old} 更新到 {}。{REFRESH_HINT}", manifest.name, manifest.version),
+                Some(old) => format!("已把「{}」从 {old} 更新到 {}。{hint}", manifest.name, manifest.version),
                 None => match claude_local::extensions::set_enabled(&manifest.id, true) {
-                    Ok(_) => format!("已安装并启用「{}」{}，{REFRESH_HINT}", manifest.name, manifest.version),
+                    Ok(_) => format!("已安装并启用「{}」{}，{hint}", manifest.name, manifest.version),
                     Err(error) => format!("已安装「{}」，但没能启用：{error:#}", manifest.name),
                 },
             };
@@ -507,5 +519,11 @@ mod linux_ipc_tests {
 
         let toggle = serde_json::to_value(claude_mom_set_autostart(true)).unwrap();
         assert_eq!(toggle["status"], "failed");
+    }
+
+    #[test]
+    fn linux_extension_effect_hint_adapts_to_recorded_and_three_p_modes() {
+        assert_eq!(extension_effect_hint_for(false), "刷新 Claude 页面（Cmd/Ctrl+R）生效。");
+        assert_eq!(extension_effect_hint_for(true), "下次打开录制版时生效。");
     }
 }

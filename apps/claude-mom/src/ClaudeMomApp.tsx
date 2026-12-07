@@ -40,6 +40,7 @@ import {
   API_FORMAT_LABELS,
   IMPORT_SOURCES,
   LINUX_MODE_LABEL,
+  LINUX_ONE_P_MODE_LABEL,
   SOURCE_LABELS,
   WINDOW_PRESETS,
   claudeState,
@@ -54,6 +55,9 @@ import {
   formatWindow,
   hostOf,
   isOk,
+  launchBlockReason,
+  listenAutoTakeover,
+  localCaControls,
   localizedText,
   modelLabel,
   normalizeModels,
@@ -190,8 +194,9 @@ export function ClaudeMomApp() {
     })();
   }, [acceptBook, refreshStatus]);
 
+  const autoTakeoverListening = listenAutoTakeover(platform, status);
   useEffect(() => {
-    if (!platform || platform === "linux" || !fullMode) return;
+    if (!autoTakeoverListening) return;
     let disposed = false;
     let unlisten: (() => void) | null = null;
     void listen("claude-local-changed", () => {
@@ -208,7 +213,7 @@ export function ClaudeMomApp() {
       disposed = true;
       unlisten?.();
     };
-  }, [fullMode, platform, refreshStatus]);
+  }, [autoTakeoverListening, refreshStatus]);
 
   useEffect(() => {
     if ((!status?.running && !status?.claudeRunning && !status?.localProcess && !status?.pendingProfileRestore) || busy) return;
@@ -326,7 +331,7 @@ export function ClaudeMomApp() {
   const showWarning = Boolean(status && showStatusWarning(status, steps));
   const canLaunch = Boolean(desktopLaunchReady(status) && active && !profileProblem(active));
   const showStop = Boolean(status?.running || status?.localProcess || status?.pendingProfileRestore) && !status?.capabilities?.profileBlocked;
-  const unlockedCount = countUnlockedCapabilities(status?.config, fullMode);
+  const unlockedCount = countUnlockedCapabilities(status?.config, status ? settingsVisibility(status) : fullMode);
 
   const upstreamList = (
     <div className="cm-sublist">
@@ -421,7 +426,7 @@ export function ClaudeMomApp() {
               <span>{status.version}</span>
             </div>
           ) : null}
-          {modeLabel === LINUX_MODE_LABEL ? <span>{modeLabel}</span> : null}
+          {modeLabel === LINUX_ONE_P_MODE_LABEL || modeLabel === LINUX_MODE_LABEL ? <span>{modeLabel}</span> : null}
           {updatesEnabled ? (
             update.phase === "available" ? (
               <button className="cm-update-chip" onClick={() => void runInstall()} type="button">更新到 {update.version}</button>
@@ -477,13 +482,7 @@ export function ClaudeMomApp() {
               className="cm-btn cm-btn-primary"
               disabled={busy !== null || !canLaunch || Boolean(status?.claudeRunning)}
               onClick={() => void claudeAction("launch")}
-              title={
-                status?.capabilities?.profileBlocked
-                  ? "Claude 配置正被占用或暂不可用"
-                  : status?.claudeRunning
-                    ? "先完全退出 Claude 再启动"
-                    : undefined
-              }
+              title={launchBlockReason(status)}
               type="button"
             >
               {busy === "launch" ? <Loader2 className="cm-spin" /> : <Play />}启动 Claude
@@ -567,7 +566,7 @@ export function ClaudeMomApp() {
               ) : extensions.kind === "notice" ? (
                 <div className="cm-settings"><PageHead hint={extensions.hint} title="扩展" /></div>
               ) : (
-                <Extensions onNotice={say} threePMode={Boolean(status?.config.threePMode)} />
+                <Extensions onNotice={say} threePMode={status && Boolean(status.config.threePMode)} />
               )
             ) : (
               <SystemSettings
@@ -968,7 +967,7 @@ function CapabilitiesPage({ status, busy, unlockedCount, onConfigure, onAction, 
   if (!vis.capabilitiesTab) {
     return (
       <div className="cm-settings">
-        <PageHead hint="Linux 的 3p 模式使用 Claude 自带的界面，不支持登录态与桌面能力解锁。" title="能力解锁" />
+        <PageHead hint="当前平台暂不支持登录态与桌面能力解锁。" title="能力解锁" />
       </div>
     );
   }
@@ -995,7 +994,7 @@ function CapabilitiesPage({ status, busy, unlockedCount, onConfigure, onAction, 
         ) : (
           <>
             <span className="cm-tag" data-tone={status.caTrusted ? "ok" : "warn"}>
-              {status.caTrusted ? "证书已信任" : "证书未信任"}
+              {localCaControls(status).label}
             </span>
             {vis.voice ? (
               <span className="cm-tag" data-tone={status.dictationReady ? "ok" : undefined}>
@@ -1008,15 +1007,21 @@ function CapabilitiesPage({ status, busy, unlockedCount, onConfigure, onAction, 
 
       <div className="cm-section-title"><span>核心体验</span></div>
       <div className="cm-feat-grid">
-        <FeatureCard
-          badge="中文"
-          checked={config.localization}
-          desc={threeP ? "本机版不支持：安装包语言包不含中文。" : "完整中文界面词表，覆盖 Chat / Code / Cowork 与设置页。"}
-          disabled={disabled || threeP}
-          icon={<Languages />}
-          onChange={(next) => onConfigure({ localization: next })}
-          title="界面汉化"
-        />
+        {vis.localization ? (
+          <FeatureCard
+            badge="中文"
+            checked={config.localization}
+            desc={threeP
+              ? "本机版不支持：安装包语言包不含中文。"
+              : vis.nativeDesktop
+                ? "完整中文界面词表，覆盖 Chat / Code / Cowork 与设置页。"
+                : "完整中文界面词表，覆盖 Chat / Code 与设置页。"}
+            disabled={disabled || threeP}
+            icon={<Languages />}
+            onChange={(next) => onConfigure({ localization: next })}
+            title="界面汉化"
+          />
+        ) : null}
         {vis.voice ? (
           <FeatureCard
             badge="离线 SenseVoice"
@@ -1031,27 +1036,31 @@ function CapabilitiesPage({ status, busy, unlockedCount, onConfigure, onAction, 
             {config.voiceInput && !threeP && !status.dictationReady ? <VoiceModel onReady={() => onAction("prepare")} /> : null}
           </FeatureCard>
         ) : null}
-        <FeatureCard
-          checked={config.cowork ?? true}
-          desc="解锁 Cowork 本地协作任务面板与桌面虚拟机（平台条件仍由 Claude 检查）。"
-          disabled={disabled || threeP}
-          icon={<Sparkles />}
-          onChange={(next) => onConfigure({ cowork: next })}
-          title="Cowork 协作"
-        >
-          {(config.cowork ?? true) && status.caMachineSupported && !status.caMachineTrusted ? (
-            <div className="cm-row-actions">
-              <span className="cm-field-hint cm-grow">Cowork 虚拟机需安装系统级根证书（需管理员授权）。</span>
-              <button className="cm-btn cm-btn-small" disabled={busy !== null} onClick={() => onAction("trust_machine")} type="button">
-                <ShieldCheck />安装系统证书
-              </button>
-            </div>
-          ) : null}
-        </FeatureCard>
+        {vis.nativeDesktop ? (
+          <FeatureCard
+            checked={config.cowork ?? true}
+            desc="解锁 Cowork 本地协作任务面板与桌面虚拟机（平台条件仍由 Claude 检查）。"
+            disabled={disabled || threeP}
+            icon={<Sparkles />}
+            onChange={(next) => onConfigure({ cowork: next })}
+            title="Cowork 协作"
+          >
+            {(config.cowork ?? true) && status.caMachineSupported && !status.caMachineTrusted ? (
+              <div className="cm-row-actions">
+                <span className="cm-field-hint cm-grow">Cowork 虚拟机需安装系统级根证书（需管理员授权）。</span>
+                <button className="cm-btn cm-btn-small" disabled={busy !== null} onClick={() => onAction("trust_machine")} type="button">
+                  <ShieldCheck />安装系统证书
+                </button>
+              </div>
+            ) : null}
+          </FeatureCard>
+        ) : null}
         <FeatureCard
           badge="默认开"
           checked={config.hubHome ?? true}
-          desc="对话与 Cowork 合并在同一个主页输入框；关掉后恢复经典切换标签。"
+          desc={vis.nativeDesktop
+            ? "对话与 Cowork 合并在同一个主页输入框；关掉后恢复经典切换标签。"
+            : "去掉顶部页签切换，直接用一个主页输入框；关掉后恢复经典切换标签。"}
           disabled={disabled || threeP}
           icon={<LayoutGrid />}
           onChange={(next) => onConfigure({ hubHome: next })}
@@ -1061,76 +1070,82 @@ function CapabilitiesPage({ status, busy, unlockedCount, onConfigure, onAction, 
 
       <div className="cm-section-title"><span>桌面增强（Claude Desktop 18.x 实验能力）</span></div>
       <div className="cm-feat-grid">
-        <FeatureCard
-          badge="电脑控制套件"
-          badgeTone={config.computerUse ? "accent" : undefined}
-          checked={config.computerUse}
-          desc="允许 Claude 截屏并操控桌面应用（需要 Spotlight 与系统辅助功能/录屏权限）。"
-          disabled={disabled || threeP}
-          icon={<MousePointerClick />}
-          onChange={(next) =>
-            onConfigure(next ? { computerUse: true } : { computerUse: false, backgroundMode: false, forceBackgroundMode: false, watchRecord: false })
-          }
-          span={2}
-          title="电脑控制"
-        >
-          <div className="cm-feat-sub-grid">
-            <MiniToggle
-              checked={config.backgroundMode}
-              desc="应用级后台操作，不抢占前台焦点。"
+        {vis.nativeDesktop ? (
+          <>
+            <FeatureCard
+              badge="电脑控制套件"
+              badgeTone={config.computerUse ? "accent" : undefined}
+              checked={config.computerUse}
+              desc="允许 Claude 截屏并操控桌面应用（需要 Spotlight 与系统辅助功能/录屏权限）。"
               disabled={disabled || threeP}
-              onChange={(next) => onConfigure(next ? { backgroundMode: true } : { backgroundMode: false, forceBackgroundMode: false })}
-              title="后台模式"
-            />
-            <MiniToggle
-              checked={config.forceBackgroundMode ?? false}
-              desc="解除新 macOS 版本上限提示。"
-              disabled={disabled || threeP}
-              onChange={(next) => onConfigure({ forceBackgroundMode: next })}
-              title="新系统也开后台"
-            />
-            <MiniToggle
-              checked={config.watchRecord ?? false}
-              desc="录屏 + 键鼠轨迹 + 口述教 Claude 做流程。"
-              disabled={disabled || threeP}
-              onChange={(next) => onConfigure({ watchRecord: next })}
-              title="录屏示教"
-            />
-          </div>
-        </FeatureCard>
+              icon={<MousePointerClick />}
+              onChange={(next) =>
+                onConfigure(next ? { computerUse: true } : { computerUse: false, backgroundMode: false, forceBackgroundMode: false, watchRecord: false })
+              }
+              span={2}
+              title="电脑控制"
+            >
+              <div className="cm-feat-sub-grid">
+                <MiniToggle
+                  checked={config.backgroundMode}
+                  desc="应用级后台操作，不抢占前台焦点。"
+                  disabled={disabled || threeP}
+                  onChange={(next) => onConfigure(next ? { backgroundMode: true } : { backgroundMode: false, forceBackgroundMode: false })}
+                  title="后台模式"
+                />
+                <MiniToggle
+                  checked={config.forceBackgroundMode ?? false}
+                  desc="解除新 macOS 版本上限提示。"
+                  disabled={disabled || threeP}
+                  onChange={(next) => onConfigure({ forceBackgroundMode: next })}
+                  title="新系统也开后台"
+                />
+                <MiniToggle
+                  checked={config.watchRecord ?? false}
+                  desc="录屏 + 键鼠轨迹 + 口述教 Claude 做流程。"
+                  disabled={disabled || threeP}
+                  onChange={(next) => onConfigure({ watchRecord: next })}
+                  title="录屏示教"
+                />
+              </div>
+            </FeatureCard>
 
-        <FeatureCard
-          badge="Quick Write"
-          badgeTone="accent"
-          checked={config.quickWrite ?? false}
-          desc="任意 macOS 应用光标处：按住右 Cmd 听写、右 Opt 呼出改写卡片、右 Cmd+Opt 语音下指令（启动时自动同步配置，需给 Claude 授辅助功能权限）。"
-          disabled={disabled || threeP}
-          icon={<Wand2 />}
-          onChange={(next) => onConfigure({ quickWrite: next })}
-          title="全局快捷写作 HUD"
-        />
-        <FeatureCard
-          badge="iOS / Android"
-          checked={config.simulator ?? false}
-          desc="解锁内置 iOS 模拟器（需完整 Xcode）与 Android 模拟器 MCP：截图、点按、滑动、构建与日志。"
-          disabled={disabled || threeP}
-          icon={<Smartphone />}
-          onChange={(next) => onConfigure({ simulator: next })}
-          title="移动模拟器控制"
-        />
-        <FeatureCard
-          badge="macOS .app"
-          checked={config.artifactApps ?? false}
-          desc="允许将任意 Artifact / Frame 安装为独立桌面应用，拥有独立 Dock 图标与原生通知。"
-          disabled={disabled || threeP}
-          icon={<AppWindow />}
-          onChange={(next) => onConfigure({ artifactApps: next })}
-          title="Artifact 独立 App"
-        />
+            <FeatureCard
+              badge="Quick Write"
+              badgeTone="accent"
+              checked={config.quickWrite ?? false}
+              desc="任意 macOS 应用光标处：按住右 Cmd 听写、右 Opt 呼出改写卡片、右 Cmd+Opt 语音下指令（启动时自动同步配置，需给 Claude 授辅助功能权限）。"
+              disabled={disabled || threeP}
+              icon={<Wand2 />}
+              onChange={(next) => onConfigure({ quickWrite: next })}
+              title="全局快捷写作 HUD"
+            />
+            <FeatureCard
+              badge="iOS / Android"
+              checked={config.simulator ?? false}
+              desc="解锁内置 iOS 模拟器（需完整 Xcode）与 Android 模拟器 MCP：截图、点按、滑动、构建与日志。"
+              disabled={disabled || threeP}
+              icon={<Smartphone />}
+              onChange={(next) => onConfigure({ simulator: next })}
+              title="移动模拟器控制"
+            />
+            <FeatureCard
+              badge="macOS .app"
+              checked={config.artifactApps ?? false}
+              desc="允许将任意 Artifact / Frame 安装为独立桌面应用，拥有独立 Dock 图标与原生通知。"
+              disabled={disabled || threeP}
+              icon={<AppWindow />}
+              onChange={(next) => onConfigure({ artifactApps: next })}
+              title="Artifact 独立 App"
+            />
+          </>
+        ) : null}
         <FeatureCard
           badge="Chromium"
           checked={config.builtinBrowser ?? false}
-          desc="解锁应用内嵌浏览器面板、Cowork 浏览器与 Chrome Web Store 扩展安装能力。"
+          desc={vis.nativeDesktop
+            ? "解锁应用内嵌浏览器面板、Cowork 浏览器与 Chrome Web Store 扩展安装能力。"
+            : "解锁应用内嵌 Chromium 浏览器面板与页面扩展能力。"}
           disabled={disabled || threeP}
           icon={<Globe />}
           onChange={(next) => onConfigure({ builtinBrowser: next })}
@@ -1143,13 +1158,17 @@ function CapabilitiesPage({ status, busy, unlockedCount, onConfigure, onAction, 
           disabled={disabled || threeP}
           icon={<GitBranch />}
           onChange={(next) => onConfigure({ sideSessions: next })}
-          span={2}
+          span={vis.nativeDesktop ? 2 : undefined}
           title="并行子会话"
         />
       </div>
 
-      <div className="cm-section-title"><span>跨设备协同</span></div>
-      <RemoteControlSection config={config} disabled={disabled} onConfigure={onConfigure} running={status.running} />
+      {vis.remoteControl ? (
+        <>
+          <div className="cm-section-title"><span>跨设备协同</span></div>
+          <RemoteControlSection config={config} disabled={disabled} onConfigure={onConfigure} running={status.running} />
+        </>
+      ) : null}
     </div>
   );
 }
@@ -1213,7 +1232,7 @@ function ExtensionConfig({ item, busy, onSave, onNotice }: {
   );
 }
 
-function Extensions({ threePMode, onNotice }: { threePMode: boolean; onNotice: (text: string, tone?: "ok" | "error") => void }) {
+function Extensions({ threePMode, onNotice }: { threePMode: boolean | null; onNotice: (text: string, tone?: "ok" | "error") => void }) {
   const [items, setItems] = useState<ExtensionInfo[] | null>(null);
   const [market, setMarket] = useState<MarketEntry[] | null>(null);
   const [marketError, setMarketError] = useState<string | null>(null);
@@ -1310,9 +1329,13 @@ function Extensions({ threePMode, onNotice }: { threePMode: boolean; onNotice: (
     (entry) => !needle || [entry.name, entry.id, entry.author, entry.description, entry.repo].some((text) => text.toLowerCase().includes(needle)),
   );
 
+  const effectHint = threePMode === null ? "" : threePMode
+    ? "当前为本机版，改动将在下次切回录制版时生效。"
+    : "改动后刷新 Claude 页面（Cmd/Ctrl+R）生效。";
+
   return (
     <div className="cm-settings">
-      <PageHead badge="所有上游通用" hint="注入 Claude 页面的脚本、样式和 Codex++ 拓展包。改动后刷新 Claude 页面（Cmd/Ctrl+R）生效。" title="扩展">
+      <PageHead badge="所有上游通用" hint={`注入 Claude 页面的脚本、样式和 Codex++ 拓展包。${effectHint}`} title="扩展">
         <button className="cm-btn cm-btn-small" disabled={busy !== null} onClick={() => void call("open", "claude_local_extension_open_folder")} type="button">
           <FolderOpen />打开目录
         </button>
@@ -1320,8 +1343,6 @@ function Extensions({ threePMode, onNotice }: { threePMode: boolean; onNotice: (
           {busy === "import" ? <Loader2 className="cm-spin" /> : <PackagePlus />}导入扩展
         </button>
       </PageHead>
-
-      {threePMode ? <p className="cm-warn-text">当前是本机版界面：它不经本地服务，扩展不会生效。换回录制版后可用。</p> : null}
 
       <div className="cm-card-line">
         <div className="cm-seg" role="tablist">
@@ -1685,9 +1706,10 @@ function VoiceModel({ onReady }: { onReady: () => void }) {
   );
 }
 
-function DesktopBehaviorSection({ config, disabled, onConfigure, onNotice }: {
+function DesktopBehaviorSection({ config, disabled, nativeDesktop, onConfigure, onNotice }: {
   config: ClaudeConfig;
   disabled: boolean;
+  nativeDesktop: boolean;
   onConfigure: (patch: Partial<ClaudeConfig>) => void;
   onNotice: (text: string, tone?: "ok" | "error") => void;
 }) {
@@ -1695,12 +1717,13 @@ function DesktopBehaviorSection({ config, disabled, onConfigure, onNotice }: {
   const [savingAutostart, setSavingAutostart] = useState(false);
 
   useEffect(() => {
+    if (!nativeDesktop) return;
     void invoke<CommandResult<AutostartStatus>>("claude_mom_autostart_status")
       .then((result) => {
         if (isOk(result)) setAutostart({ supported: result.supported, enabled: result.enabled });
       })
       .catch(() => {});
-  }, []);
+  }, [nativeDesktop]);
 
   const toggleAutostart = async (enabled: boolean) => {
     setSavingAutostart(true);
@@ -1717,15 +1740,17 @@ function DesktopBehaviorSection({ config, disabled, onConfigure, onNotice }: {
 
   return (
     <section className="cm-card">
-      <span className="cm-card-label">启动与接管</span>
-      <Toggle
-        checked={config.autoTakeover === true}
-        detail="ClaudeMom 驻留托盘时，直接双击桌面 / 程序坞的 Claude 图标会自动关闭原版并用本地服务重拉；想临时用官方账号时关闭此开关即可。"
-        disabled={disabled}
-        label="自动接管 Claude Desktop"
-        onChange={(next) => onConfigure({ autoTakeover: next })}
-      />
-      {autostart?.supported ? (
+      <span className="cm-card-label">{nativeDesktop ? "启动与接管" : "会话与模型"}</span>
+      {nativeDesktop ? (
+        <Toggle
+          checked={config.autoTakeover === true}
+          detail="ClaudeMom 驻留托盘时，直接双击桌面 / 程序坞的 Claude 图标会自动关闭原版并用本地服务重拉；想临时用官方账号时关闭此开关即可。"
+          disabled={disabled}
+          label="自动接管 Claude Desktop"
+          onChange={(next) => onConfigure({ autoTakeover: next })}
+        />
+      ) : null}
+      {nativeDesktop && autostart?.supported ? (
         <Toggle
           checked={autostart.enabled}
           detail="登录系统后静默在托盘后台启动 ClaudeMom，配合「自动接管」开机直接双击官方图标即可生效。"
@@ -1761,6 +1786,7 @@ function SystemSettings({ status, busy, onConfigure, onAction, onNotice }: {
 }) {
   if (!status) return <div className="cm-placeholder"><Loader2 className="cm-spin" /></div>;
   const vis = settingsVisibility(status);
+  const ca = localCaControls(status);
   const config = status.config;
   const disabled = busy !== null || !status.supported;
   const displayName = (config.displayName || "").trim() || "Local User";
@@ -1789,7 +1815,11 @@ function SystemSettings({ status, busy, onConfigure, onAction, onNotice }: {
     <div className="cm-settings">
       <PageHead
         badge="所有上游通用"
-        hint={vis.fullMode ? "界面模式、自动接管、命令行会话共享、本地模拟账号外观与证书管理。" : "Linux 下目前仅支持 3p 网关模式。"}
+        hint={vis.fullMode
+          ? vis.nativeDesktop
+            ? "界面模式、自动接管、命令行会话共享、本地模拟账号外观与证书管理。"
+            : "界面模式、命令行会话共享、本地模拟账号外观与证书管理。"
+          : "当前仅支持本机版（3p 网关模式）。"}
         title="设置"
       />
 
@@ -1806,7 +1836,9 @@ function SystemSettings({ status, busy, onConfigure, onAction, onNotice }: {
                 type="button"
               >
                 <strong>录制版（登录模式）<span className="cm-tag" data-tone="accent">推荐</span></strong>
-                <span>模拟已登录账号，支持完整中文界面、离线语音、电脑控制、页面扩展与 18.x 能力解锁。</span>
+                <span>{vis.nativeDesktop
+                  ? "模拟已登录账号，支持完整中文界面、离线语音、电脑控制、页面扩展与 18.x 能力解锁。"
+                  : "模拟已登录账号，支持完整中文界面、页面扩展、内置浏览器、并行子会话与手机遥控。"}</span>
               </button>
               <button
                 aria-pressed={Boolean(config.threePMode)}
@@ -1847,7 +1879,13 @@ function SystemSettings({ status, busy, onConfigure, onAction, onNotice }: {
       </section>
 
       {vis.desktopBehavior ? (
-        <DesktopBehaviorSection config={config} disabled={disabled} onConfigure={onConfigure} onNotice={onNotice} />
+        <DesktopBehaviorSection
+          config={config}
+          disabled={disabled}
+          nativeDesktop={vis.nativeDesktop}
+          onConfigure={onConfigure}
+          onNotice={onNotice}
+        />
       ) : null}
 
       {vis.sessions ? (
@@ -1855,14 +1893,18 @@ function SystemSettings({ status, busy, onConfigure, onAction, onNotice }: {
           <span className="cm-card-label">会话与 Claude Code</span>
           <Toggle
             checked={config.codeShareHome ?? true}
-            detail="开：Code 页签和命令行共用 ~/.claude（会话、MCP、插件同一份；~/.claude/settings.json 里的接口地址优先）。关：用独立目录，走这里选的上游。"
+            detail={config.threePMode
+              ? (vis.nativeDesktop
+                ? "这个开关只在下次使用录制版（1p）时生效；本机版（3p）不接管 Claude Code 目录。"
+                : "本机版（3p）固定使用 ~/.claude。这个开关只在下次使用录制版（1p）时生效。")
+              : "开：Code 页签和命令行共用 ~/.claude（会话、MCP、插件同一份；~/.claude/settings.json 里的接口地址优先）。关：用独立目录，走这里选的上游。"}
             disabled={disabled}
             label="和命令行共用 ~/.claude"
             onChange={(next) => onConfigure({ codeShareHome: next })}
           />
           <Toggle
             checked={config.sessionSync === true}
-            detail="启动前自动同步 3P 本机模式与完整录制模式的 Code 会话记录。"
+            detail="启动录制版或本机版前，自动同步两种模式的 Code 会话记录。"
             disabled={disabled}
             label="同步 3p 模式的会话"
             onChange={(next) => onConfigure({ sessionSync: next })}
@@ -1905,21 +1947,29 @@ function SystemSettings({ status, busy, onConfigure, onAction, onNotice }: {
           <div className="cm-card-head">
             <span className="cm-card-label">本地根证书</span>
             <span className="cm-tag" data-tone={status.caTrusted ? "ok" : "warn"}>
-              {status.caTrusted ? "已信任" : status.caReady ? "未信任" : "未准备"}
+              {ca.label}
             </span>
           </div>
-          <span className="cm-toggle-desc">本地兼容服务仅在本机环回接管 Claude Desktop 的账号与功能接口，证书随时可取消信任。</span>
-          <div className="cm-row-actions">
-            {!status.caReady ? (
+          <span className="cm-toggle-desc">
+            {status.capabilities?.platform === "linux"
+              ? "写入当前用户的 NSS 证书库（优先 ~/.pki/nssdb），无需管理员权限，只在本机有效；证书随时可取消信任。"
+              : "本地兼容服务仅在本机环回接管 Claude Desktop 的账号与功能接口，证书随时可取消信任。"}
+          </span>
+          <div
+            className="cm-row-actions"
+            title={status.capabilities?.platform === "linux" ? "写入当前用户的 NSS 证书库（优先 ~/.pki/nssdb），无需管理员权限，只在本机有效。" : undefined}
+          >
+            {ca.showPrepare ? (
               <button className="cm-btn cm-btn-small" disabled={busy !== null} onClick={() => onAction("prepare")} type="button">生成证书</button>
             ) : null}
-            {status.caTrusted ? (
-              <button className="cm-btn cm-btn-small cm-btn-danger" disabled={busy !== null} onClick={() => onAction("untrust")} type="button">取消信任</button>
-            ) : (
+            {ca.showTrust ? (
               <button className="cm-btn cm-btn-small cm-btn-primary" disabled={busy !== null} onClick={() => onAction("trust")} type="button">
                 <ShieldCheck />信任本地证书
               </button>
-            )}
+            ) : null}
+            {ca.showUntrust ? (
+              <button className="cm-btn cm-btn-small cm-btn-danger" disabled={busy !== null} onClick={() => onAction("untrust")} type="button">取消信任</button>
+            ) : null}
           </div>
         </section>
       ) : null}

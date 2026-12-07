@@ -4,9 +4,11 @@ import test from "node:test";
 import {
   claudeState, compareVersions, configInputText, configValues, countUnlockedCapabilities,
   desktopLaunchReady, emptyProfile, extensionRuntimeNote, extensionsPage, formatWindow, hostOf,
-  LINUX_MODE_LABEL, localizedText, normalizeModels, parseConfigInput, platformForStatus,
-  profileProblem, SECRET_MASK, settingsVisibility, setupSteps, showStatusWarning, showVoiceSettings,
-  sideModeLabel, supportsOneP, templateLabel, type ClaudeStatus, type ExtensionConfigField, type ExtensionInfo,
+  launchBlockReason, LINUX_MODE_LABEL, LINUX_ONE_P_MODE_LABEL, listenAutoTakeover, localCaControls,
+  localizedText, normalizeModels, parseConfigInput, platformForStatus, profileProblem, SECRET_MASK,
+  settingsVisibility, setupSteps, showStatusWarning, showVoiceSettings, sideModeLabel, supportsOneP,
+  templateLabel, type ClaudeCapabilities, type ClaudeStatus, type ExtensionConfigField,
+  type ExtensionInfo,
 } from "./model.ts";
 
 const status = (patch: Partial<ClaudeStatus> = {}): ClaudeStatus => ({
@@ -167,110 +169,317 @@ test("QR encoder produces valid ISO 18004 matrices with finder/timing patterns a
   assert.ok(svg.path.startsWith("M2,2h1v1h-1z"));
 });
 
-const linuxCapabilities = { platform: "linux", supportsOneP: false, supportsExtensions: false, supportsLocalization: false, supportsDictation: false, canLaunchThreeP: true, profileBlocked: false };
-const macosCapabilities = { platform: "macos", supportsOneP: true, supportsExtensions: true, supportsLocalization: true, supportsDictation: true, canLaunchThreeP: true, profileBlocked: false };
+const linuxDualCapabilities: ClaudeCapabilities = {
+  platform: "linux",
+  profileBlocked: false,
+  supportsOneP: true,
+  supportsExtensions: true,
+  supportsLocalization: true,
+  supportsDictation: false,
+  supportsNativeDesktop: false,
+  canLaunchThreeP: true,
+  canLaunchOneP: true,
+};
 
-test("settingsVisibility gates full-mode, capabilities, voice, desktop behavior, sessions, account, and certificates sections", () => {
+const nativeDesktopCapabilities: ClaudeCapabilities = {
+  platform: "macos",
+  profileBlocked: false,
+  supportsOneP: true,
+  supportsExtensions: true,
+  supportsLocalization: true,
+  supportsDictation: true,
+  supportsNativeDesktop: true,
+  canLaunchThreeP: true,
+  canLaunchOneP: true,
+};
+
+const threePOnlyCapabilities: ClaudeCapabilities = {
+  platform: "linux",
+  profileBlocked: false,
+  supportsOneP: false,
+  supportsExtensions: false,
+  supportsLocalization: false,
+  supportsDictation: false,
+  supportsNativeDesktop: false,
+  canLaunchThreeP: true,
+  canLaunchOneP: false,
+};
+
+test("settingsVisibility gates Linux 1p/3p cleanly and preserves macOS/Windows v0.1.16 layout", () => {
+  // Linux 1p（录制版）：启用能力页、汉化、会话与模型、手机遥控、会话、模拟账号、证书；隐藏语音与原生桌面特性。
   assert.deepEqual(
-    settingsVisibility(status({ capabilities: linuxCapabilities, config: { ...status().config, threePMode: false } })),
+    settingsVisibility(status({ capabilities: linuxDualCapabilities, config: { ...status().config, threePMode: false } })),
     {
-      fullMode: false, recordedMode: false, capabilitiesTab: false, voice: false,
-      desktopBehavior: false, sessions: false, accountAppearance: false, certificates: false,
+      fullMode: true, recordedMode: true, capabilitiesTab: true, localization: true, voice: false,
+      nativeDesktop: false, desktopBehavior: true, remoteControl: true, sessions: true,
+      accountAppearance: true, certificates: true,
     },
   );
+  // Linux 3p（本机版 / gatewayOnly）：隐藏 desktopBehavior、remoteControl 与模拟账号避免空卡片，保留会话与证书管理。
   assert.deepEqual(
-    settingsVisibility(status()),
+    settingsVisibility(status({ capabilities: linuxDualCapabilities, config: { ...status().config, threePMode: true } })),
     {
-      fullMode: true, recordedMode: true, capabilitiesTab: true, voice: true,
-      desktopBehavior: true, sessions: true, accountAppearance: true, certificates: true,
+      fullMode: true, recordedMode: false, capabilitiesTab: true, localization: true, voice: false,
+      nativeDesktop: false, desktopBehavior: false, remoteControl: false, sessions: true,
+      accountAppearance: false, certificates: true,
     },
   );
+  // 兜底的纯 3p 能力组合保持全关。
   assert.deepEqual(
-    settingsVisibility(status({ config: { ...status().config, threePMode: true } })),
+    settingsVisibility(status({ capabilities: threePOnlyCapabilities, config: { ...status().config, threePMode: false } })),
     {
-      fullMode: true, recordedMode: false, capabilitiesTab: true, voice: true,
-      desktopBehavior: true, sessions: true, accountAppearance: true, certificates: true,
+      fullMode: false, recordedMode: false, capabilitiesTab: false, localization: false, voice: false,
+      nativeDesktop: false, desktopBehavior: false, remoteControl: false, sessions: false,
+      accountAppearance: false, certificates: false,
     },
   );
+  // macOS / Windows 1p 与 3p 保持全部区块（含手机遥控、启动与接管、模拟账号）。
+  for (const capabilities of [undefined, nativeDesktopCapabilities, { ...nativeDesktopCapabilities, platform: "windows" }]) {
+    assert.deepEqual(
+      settingsVisibility(status({ capabilities, config: { ...status().config, threePMode: false } })),
+      {
+        fullMode: true, recordedMode: true, capabilitiesTab: true, localization: true, voice: true,
+        nativeDesktop: true, desktopBehavior: true, remoteControl: true, sessions: true,
+        accountAppearance: true, certificates: true,
+      },
+    );
+    assert.deepEqual(
+      settingsVisibility(status({ capabilities, config: { ...status().config, threePMode: true } })),
+      {
+        fullMode: true, recordedMode: false, capabilitiesTab: true, localization: true, voice: true,
+        nativeDesktop: true, desktopBehavior: true, remoteControl: true, sessions: true,
+        accountAppearance: true, certificates: true,
+      },
+    );
+  }
   assert.deepEqual(
-    settingsVisibility(status({ capabilities: { ...macosCapabilities, supportsDictation: false } })),
+    settingsVisibility(status({ capabilities: { ...nativeDesktopCapabilities, supportsDictation: false } })),
     {
-      fullMode: true, recordedMode: true, capabilitiesTab: true, voice: false,
-      desktopBehavior: true, sessions: true, accountAppearance: true, certificates: true,
+      fullMode: true, recordedMode: true, capabilitiesTab: true, localization: true, voice: false,
+      nativeDesktop: true, desktopBehavior: true, remoteControl: true, sessions: true,
+      accountAppearance: true, certificates: true,
     },
   );
 });
 
-test("supportsOneP, sideModeLabel, and countUnlockedCapabilities avoid first-paint flashes while pending or on Linux", () => {
+test("supportsOneP, sideModeLabel, and countUnlockedCapabilities avoid startup flashes and count platform-supported flags", () => {
   assert.equal(supportsOneP(undefined, null), false);
-  assert.equal(supportsOneP("linux", null), false);
+  assert.equal(supportsOneP("linux", null), true);
   assert.equal(supportsOneP("macos", null), true);
   assert.equal(supportsOneP("windows", null), true);
-  assert.equal(supportsOneP("macos", status({ capabilities: linuxCapabilities })), false);
-  assert.equal(supportsOneP(undefined, status({ capabilities: macosCapabilities })), true);
+  assert.equal(supportsOneP("macos", status({ capabilities: threePOnlyCapabilities })), false);
+  assert.equal(supportsOneP(undefined, status({ capabilities: nativeDesktopCapabilities })), true);
+  assert.equal(supportsOneP(undefined, status({ capabilities: linuxDualCapabilities })), true);
 
   assert.equal(sideModeLabel(undefined, null), "");
-  assert.equal(sideModeLabel("linux", null), LINUX_MODE_LABEL);
-  assert.equal(sideModeLabel("macos", null), "录制版（登录模式）");
-  assert.equal(sideModeLabel("windows", null), "录制版（登录模式）");
+  assert.equal(sideModeLabel("linux", null), "");
+  assert.equal(sideModeLabel("macos", null), "");
+  assert.equal(sideModeLabel("windows", null), "");
+  assert.equal(sideModeLabel("linux", status({ capabilities: linuxDualCapabilities, config: { ...status().config, threePMode: false } })), LINUX_ONE_P_MODE_LABEL);
+  assert.equal(sideModeLabel("linux", status({ capabilities: linuxDualCapabilities, config: { ...status().config, threePMode: true } })), LINUX_MODE_LABEL);
   assert.equal(sideModeLabel("macos", status({ config: { ...status().config, threePMode: true } })), "本机版（3P）");
   assert.equal(sideModeLabel("windows", status({ config: { ...status().config, threePMode: false } })), "录制版（登录模式）");
-  assert.equal(sideModeLabel(undefined, status({ capabilities: linuxCapabilities })), LINUX_MODE_LABEL);
-  assert.equal(sideModeLabel(undefined, status({ capabilities: macosCapabilities, config: { ...status().config, threePMode: true } })), "本机版（3P）");
-  assert.equal(sideModeLabel("macos", status({ capabilities: linuxCapabilities })), LINUX_MODE_LABEL);
+  assert.equal(sideModeLabel(undefined, status({ capabilities: threePOnlyCapabilities })), LINUX_MODE_LABEL);
+  assert.equal(sideModeLabel(undefined, status({ capabilities: nativeDesktopCapabilities, config: { ...status().config, threePMode: true } })), "本机版（3P）");
+  assert.equal(sideModeLabel("macos", status({ capabilities: threePOnlyCapabilities })), LINUX_MODE_LABEL);
 
   const loadedConfig = {
     ...status().config,
-    localization: true, voiceInput: true, computerUse: true,
+    localization: true, voiceInput: true, cowork: true, hubHome: true, computerUse: true,
     quickWrite: true, simulator: true, artifactApps: true, builtinBrowser: true, sideSessions: true, remoteControl: true,
   };
   assert.equal(countUnlockedCapabilities(loadedConfig, false), 0);
   assert.equal(countUnlockedCapabilities(loadedConfig, true), 11);
+
+  // Linux 1p 仅统计本平台支持的 5 项能力（localization、hubHome、builtinBrowser、sideSessions、remoteControl）。
+  const linuxOnePVis = settingsVisibility(status({ capabilities: linuxDualCapabilities, config: loadedConfig }));
+  assert.equal(countUnlockedCapabilities(loadedConfig, linuxOnePVis), 5);
+  assert.equal(countUnlockedCapabilities(status().config, linuxOnePVis), 2); // 默认 localization + hubHome
+  // Linux 3p（gatewayOnly）所有登录态/实验能力暂停，计数为 0。
+  const linuxThreePConfig = { ...loadedConfig, threePMode: true };
+  const linuxThreePVis = settingsVisibility(status({ capabilities: linuxDualCapabilities, config: linuxThreePConfig }));
+  assert.equal(countUnlockedCapabilities(linuxThreePConfig, linuxThreePVis), 0);
 });
 
-test("Linux first run shows one upstream warning and preserves independent diagnostics", () => {
-  const linux = status({ capabilities: linuxCapabilities });
+test("Linux 1p+3p deduplicates upstream/trust warnings and preserves independent diagnostics", () => {
+  const linux = status({ caTrusted: false, capabilities: { ...linuxDualCapabilities, canLaunchOneP: false } });
   const steps = setupSteps(linux, null);
+  assert.deepEqual(steps.map((step) => step.id), ["upstream", "trust"]);
   assert.equal(showStatusWarning({ ...linux, warning: "需要上游", warningIsUpstream: true }, steps), false);
+  assert.equal(showStatusWarning({ ...linux, warning: "首次使用需要准备并信任本地证书" }, steps), false);
+  // 即使 supportsOneP 为 true，独立的 Linux 诊断（app.asar、Profile 占用）也不能被引导项吞掉。
   assert.equal(showStatusWarning({ ...linux, warning: "无法读取 app.asar" }, steps), true);
+  assert.equal(showStatusWarning({ ...linux, warning: "Profile 正由另一管理器使用", capabilities: { ...linuxDualCapabilities, profileBlocked: true } }, steps), true);
   assert.equal(showStatusWarning({ ...linux, warning: "需要上游", warningIsUpstream: true }, []), true);
 });
 
-test("Linux 本机版只显示 3p 能力，并识别待恢复的 Profile", () => {
-  const linux = status({
-    caTrusted: false,
-    capabilities: linuxCapabilities,
-  });
+test("Linux 1p/3p 切换、NSS 证书就绪、阻塞原因与左下角模式标记", () => {
   const upstream = { ...emptyProfile(), baseUrl: "https://api.example.com", model: "test" };
+  const untrustedOneP = status({
+    caTrusted: false,
+    capabilities: { ...linuxDualCapabilities, canLaunchOneP: false, onePBlockReason: "首次使用需要信任本地证书" },
+  });
+  // Linux 1p 未信任 NSS 证书：给出 trust 引导，不可启动，左下角显示 1p 模式。
+  assert.equal(LINUX_ONE_P_MODE_LABEL, "Linux 录制版（1p 模式）");
   assert.equal(LINUX_MODE_LABEL, "Linux 本机版（3p 模式）");
-  assert.deepEqual(setupSteps(linux, { ...upstream, apiFormat: "openai_responses", baseUrl: "https://provider.example/v1" }), []);
-  assert.equal(showVoiceSettings(linux), false);
+  assert.equal(sideModeLabel("linux", untrustedOneP), LINUX_ONE_P_MODE_LABEL);
+  assert.equal(sideModeLabel("linux", null), "");
+  assert.deepEqual(setupSteps(untrustedOneP, upstream).map((step) => step.id), ["trust"]);
+  assert.equal(desktopLaunchReady(untrustedOneP), false);
+  assert.equal(launchBlockReason(untrustedOneP), "首次使用需要信任本地证书");
+  assert.equal(showVoiceSettings(untrustedOneP), false);
   assert.equal(showVoiceSettings(status()), true);
-  assert.deepEqual(setupSteps(linux, upstream), []);
-  assert.equal(desktopLaunchReady(linux), true);
-  const blocked = { ...linux, localProcess: false, capabilities: { ...linux.capabilities!, profileBlocked: true } };
+
+  // 缺少 certutil 等额外 1p 阻塞原因时，不吞掉说明。
+  const missingCertutil = status({
+    caTrusted: false,
+    capabilities: { ...linuxDualCapabilities, canLaunchOneP: false, onePBlockReason: "未找到 certutil，请安装 libnss3-tools" },
+  });
+  assert.deepEqual(setupSteps(missingCertutil, upstream).map((step) => step.id), ["trust", "block"]);
+  assert.equal(launchBlockReason(missingCertutil), "未找到 certutil，请安装 libnss3-tools");
+
+  // 旧 XDG 证书库仍信任（caRevocable）时，1p 启动门控仍严格依赖当前活跃证书库的 caTrusted。
+  const legacyUntrustedWithRevocable = status({
+    caReady: true,
+    caTrusted: false,
+    caRevocable: true,
+    capabilities: { ...linuxDualCapabilities, canLaunchOneP: false, onePBlockReason: "首次使用需要信任本地证书" },
+  });
+  assert.equal(desktopLaunchReady(legacyUntrustedWithRevocable), false);
+  assert.deepEqual(setupSteps(legacyUntrustedWithRevocable, upstream).map((step) => step.id), ["trust"]);
+
+  // 信任 NSS 证书后，1p 可启动。
+  const readyOneP = status({ caTrusted: true, capabilities: linuxDualCapabilities });
+  assert.deepEqual(setupSteps(readyOneP, upstream), []);
+  assert.equal(desktopLaunchReady(readyOneP), true);
+  assert.equal(launchBlockReason(readyOneP), undefined);
+
+  // 切到 Linux 3p 模式后无需 NSS 证书，即可启动，左下角切为 3p 模式。
+  const linuxThreeP = { ...untrustedOneP, config: { ...untrustedOneP.config, threePMode: true } };
+  assert.equal(sideModeLabel("linux", linuxThreeP), LINUX_MODE_LABEL);
+  assert.deepEqual(setupSteps(linuxThreeP, { ...upstream, apiFormat: "openai_responses", baseUrl: "https://provider.example/v1" }), []);
+  assert.equal(desktopLaunchReady(linuxThreeP), true);
+
+  // app.asar 无法读取时（canLaunchOneP / canLaunchThreeP 为 false），即使已信任证书也不能启动。
+  const unreadableOneP = status({
+    caTrusted: true,
+    version: "",
+    capabilities: { ...linuxDualCapabilities, canLaunchOneP: false, canLaunchThreeP: false, onePBlockReason: "无法读取 app.asar", threePBlockReason: "无法读取 app.asar" },
+  });
+  assert.equal(desktopLaunchReady(unreadableOneP), false);
+  assert.equal(launchBlockReason(unreadableOneP), "无法读取 app.asar");
+  assert.deepEqual(setupSteps(unreadableOneP, upstream).map((step) => step.id), ["block"]);
+  assert.equal(desktopLaunchReady({ ...unreadableOneP, config: { ...unreadableOneP.config, threePMode: true } }), false);
+
+  // status.warning 已展示具体的 app.asar 诊断时，setupSteps 不再重复添加通用 block 提示。
+  const unreadableWithWarning = { ...unreadableOneP, warning: "无法打开 /usr/lib/claude-desktop/resources/app.asar：权限不足" };
+  assert.deepEqual(setupSteps(unreadableWithWarning, upstream), []);
+  assert.equal(showStatusWarning(unreadableWithWarning, setupSteps(unreadableWithWarning, upstream)), true);
+
+  // Profile 占用与待恢复保护。
+  const blocked = { ...readyOneP, localProcess: false, capabilities: { ...linuxDualCapabilities, profileBlocked: true } };
   assert.equal(desktopLaunchReady(blocked), false);
+  assert.equal(launchBlockReason(blocked), "Claude 配置正被占用或暂不可用");
   assert.deepEqual(claudeState(blocked, null), { text: "Claude 配置暂不可用", tone: "warn" });
-  assert.equal(desktopLaunchReady({ ...linux, pendingProfileRestore: true }), false);
-  assert.equal(desktopLaunchReady({ ...linux, capabilities: { ...linux.capabilities!, canLaunchThreeP: false } }), false);
-  assert.equal(claudeState({ ...linux, pendingProfileRestore: true }, null).text, "需要停止并恢复 Claude 配置");
+  assert.equal(desktopLaunchReady({ ...readyOneP, pendingProfileRestore: true }), false);
+  assert.equal(claudeState({ ...readyOneP, pendingProfileRestore: true }, null).text, "需要停止并恢复 Claude 配置");
   assert.deepEqual(
-    claudeState({ ...linux, pendingProfileRestore: true, running: true, localProcess: false }, null),
+    claudeState({ ...readyOneP, pendingProfileRestore: true, running: true, localProcess: false }, null),
     { text: "需要停止并恢复 Claude 配置", tone: "warn" },
   );
   assert.deepEqual(
-    claudeState({ ...linux, pendingProfileRestore: true, running: true, claudeRunning: true, localProcess: true }, null),
+    claudeState({ ...readyOneP, pendingProfileRestore: true, running: true, claudeRunning: true, localProcess: true }, null),
     { text: "运行中", tone: "ok" },
   );
 });
 
-test("Extensions resolves independently after an initial status failure", () => {
+test("Extensions page is driven by supportsExtensions capability across all desktop platforms", () => {
   const failedStatus = null;
   assert.equal(extensionsPage(platformForStatus(undefined, failedStatus)).kind, "loading");
-  for (const platform of ["macos", "windows"]) {
+  for (const platform of ["macos", "windows", "linux"]) {
     assert.equal(extensionsPage(platformForStatus(platform, failedStatus)).kind, "manager");
+    assert.equal(extensionsPage(platform, true).kind, "manager");
+    assert.deepEqual(extensionsPage(platform, false), {
+      kind: "notice", hint: "当前模式使用 Claude 自带的界面，不加载 ClaudeMom 扩展。",
+    });
   }
-  assert.deepEqual(extensionsPage(platformForStatus("linux", failedStatus)), {
-    kind: "notice", hint: "Linux 的 3p 模式使用 Claude 自带的界面，不加载 ClaudeMom 扩展。",
+  assert.equal(extensionsPage(undefined, true).kind, "manager");
+  assert.equal(extensionsPage(undefined, false).kind, "notice");
+});
+
+test("listenAutoTakeover follows supportsNativeDesktop capability instead of platform string alone", () => {
+  assert.equal(listenAutoTakeover(undefined, null), false);
+  assert.equal(listenAutoTakeover("linux", null), false);
+  assert.equal(listenAutoTakeover("linux", status({ capabilities: linuxDualCapabilities })), false);
+  assert.equal(listenAutoTakeover("linux", status({ capabilities: threePOnlyCapabilities })), false);
+  assert.equal(listenAutoTakeover("macos", null), true);
+  assert.equal(listenAutoTakeover("windows", null), true);
+  assert.equal(listenAutoTakeover("macos", status({ capabilities: nativeDesktopCapabilities })), true);
+  assert.equal(listenAutoTakeover("macos", status({ capabilities: { ...nativeDesktopCapabilities, supportsNativeDesktop: false } })), false);
+  assert.equal(listenAutoTakeover("macos", status({ capabilities: { ...nativeDesktopCapabilities, supportsOneP: false } })), false);
+});
+
+test("localCaControls covers secondary-DB revocable, partial-cert-loss, trusted, untrusted, and unready states", () => {
+  const upstream = { ...emptyProfile(), baseUrl: "https://api.example.com", model: "test" };
+
+  // 仅副库（旧 XDG NSS 库）仍信任：允许同时信任新库与撤销旧库，且 1p 启动仍被 caTrusted=false 拦截。
+  const secondaryRevocable = status({
+    caReady: true,
+    caTrusted: false,
+    caRevocable: true,
+    capabilities: { ...linuxDualCapabilities, canLaunchOneP: false, onePBlockReason: "首次使用需要信任本地证书" },
+  });
+  assert.deepEqual(localCaControls(secondaryRevocable), {
+    label: "旧证书库仍信任",
+    showPrepare: false,
+    showTrust: true,
+    showUntrust: true,
+  });
+  assert.equal(desktopLaunchReady(secondaryRevocable), false);
+  assert.equal(launchBlockReason(secondaryRevocable), "首次使用需要信任本地证书");
+  assert.deepEqual(setupSteps(secondaryRevocable, upstream).map((step) => step.id), ["trust"]);
+
+  // 即使后端标记可启动，当前库未获信任时也不能启动 1p。
+  const untrusted = { ...secondaryRevocable, capabilities: linuxDualCapabilities };
+  assert.equal(desktopLaunchReady(untrusted), false);
+
+  // 仅缺少 server.crt 等证书文件时，当前库也可能仍可撤销。
+  const partial = { ...untrusted, caReady: false };
+  assert.equal(desktopLaunchReady(partial), false);
+  assert.deepEqual(localCaControls(partial), {
+    label: "本地证书不完整，仍可取消信任",
+    showPrepare: true,
+    showTrust: true,
+    showUntrust: true,
+  });
+
+  // 当前活跃库已信任（含旧后端未传 caRevocable 时）：只显示取消信任。
+  assert.deepEqual(localCaControls({ caReady: true, caTrusted: true, caRevocable: true }), {
+    label: "证书已信任",
+    showPrepare: false,
+    showTrust: false,
+    showUntrust: true,
+  });
+  assert.deepEqual(localCaControls({ caReady: true, caTrusted: true }), {
+    label: "证书已信任",
+    showPrepare: false,
+    showTrust: false,
+    showUntrust: true,
+  });
+
+  // 已准备但任何库都未信任：只显示信任。
+  assert.deepEqual(localCaControls({ caReady: true, caTrusted: false, caRevocable: false }), {
+    label: "证书未信任",
+    showPrepare: false,
+    showTrust: true,
+    showUntrust: false,
+  });
+
+  // 未准备且未信任：显示准备和信任，不显示取消信任。
+  assert.deepEqual(localCaControls({ caReady: false, caTrusted: false, caRevocable: false }), {
+    label: "证书未准备",
+    showPrepare: true,
+    showTrust: true,
+    showUntrust: false,
   });
 });
