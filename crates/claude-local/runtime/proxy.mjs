@@ -374,7 +374,15 @@ const ORG = {
   ],
   billing_type: "stripe_subscription",
   is_personal: true,
-  settings: {},
+  settings: {
+    cobalt_plinth_enabled: true,
+    cobalt_plinth_juniper_enabled: true,
+    cobalt_plinth_bramble_enabled: true,
+    cobalt_plinth_gorse_enabled: true,
+    cobalt_plinth_fescue_enabled: true,
+    cobalt_plinth_org_sharing_enabled: true,
+    cobalt_plinth_presence_enabled: true,
+  },
   visibility_status: "active",
   parent_organization_uuid: null,
   rate_limit_tier: plan.rateLimitTier,
@@ -895,10 +903,18 @@ function normalizeAccountProfile(source = {}) {
   };
 }
 
-// Artifacts 必需的 3 项访问权限（不改写 cowork / computer_use / remote_control 等其他开关）：
-// cobalt_plinth 解锁侧栏 Artifacts 入口，wiggle 支持 iframe 协同，mcp_artifacts 放行内置 MCP。
+// Artifacts 及细粒度类型访问权限（不改写 cowork / computer_use / remote_control 等其他开关）：
+// cobalt_plinth 解锁侧栏 Artifacts 入口，cobalt_plinth_juniper/bramble/gorse/fescue 分别放行
+// Slides / Design / Design Systems / Docs，cobalt_plinth_org_sharing / presence 支持组织级
+// 设计系统与协作视图，wiggle 支持 iframe 协同，mcp_artifacts 放行内置 MCP。
 const ARTIFACT_ACCESS_FEATURES = {
   cobalt_plinth: "available",
+  cobalt_plinth_juniper: "available",
+  cobalt_plinth_bramble: "available",
+  cobalt_plinth_gorse: "available",
+  cobalt_plinth_fescue: "available",
+  cobalt_plinth_org_sharing: "available",
+  cobalt_plinth_presence: "available",
   wiggle: "available",
   mcp_artifacts: "available",
   ...(REMOTE_CONTROL_ENABLED ? {
@@ -1062,6 +1078,41 @@ function forceProjects(result, template) {
   result.org_growthbook = { ...result.org_growthbook, features };
 }
 
+// Artifacts Design 侧栏入口（/artifacts/design）的 GrowthBook 开关（__gb__3534519632）。
+const ARTIFACTS_DESIGN_FEATURE_ID = "3534519632";
+function forceDesignArtifacts(result, template) {
+  if (!template?.org_growthbook?.features || !result.org_growthbook?.features) return;
+  result.org_growthbook = {
+    ...result.org_growthbook,
+    features: { ...result.org_growthbook.features, [ARTIFACTS_DESIGN_FEATURE_ID]: { defaultValue: true } },
+  };
+}
+
+function handleDesignApi(req, res, p) {
+  if (p === "/v1/design/move-gate") {
+    json(res, { gate: "not_offered" });
+    return true;
+  }
+  if (p === "/v1/design/me") {
+    json(res, {
+      organization_uuid: ORG.uuid,
+      standalone_pages_redirect: true,
+      can_start_org_design_system_migration: false,
+      can_start_own_migration_list: false,
+    });
+    return true;
+  }
+  if (p === "/v1/design/projects") {
+    json(res, { projects: [], next_page_token: null });
+    return true;
+  }
+  if (p === "/v1/design/consent" && req.method === "POST") {
+    readBody(req, () => json(res, { ok: true }));
+    return true;
+  }
+  return false;
+}
+
 // Code 面板与新建项目弹窗所需的轻量本地化接口（避免转发上游 403/超时）：
 function localCodeApi(req, res, url, p) {
   if (p === "/api/v2/rum" || p.startsWith("/api/event_logging/")) {
@@ -1076,6 +1127,7 @@ function localCodeApi(req, res, url, p) {
     json(res, artifactService.latestContract());
     return true;
   }
+  if (handleDesignApi(req, res, p)) return true;
   if (p === "/api/directory/server-urls") {
     json(res, { claude_ai: "https://claude.ai", api: "https://api.anthropic.com" });
     return true;
@@ -1146,6 +1198,7 @@ function resolvedBootstrap() {
   allowConnectorSignIn(result, template);
   allowProjectImages(result, template);
   forceProjects(result, template);
+  forceDesignArtifacts(result, template);
   result.current_user_access = applyArtifactAccess(result.current_user_access ?? localUserAccess());
   result.gated_messages = withProjectMessages(result.gated_messages);
   if (useOfficialShell) {
@@ -1668,6 +1721,39 @@ function mockApi(req, res, url) {
   }
   if (method === "GET" && /^\/api\/organizations\/[^/]+\/user_artifacts\/count$/.test(p)) {
     return json(res, { count: artifactService.artifacts.listArtifacts().length });
+  }
+  if (method === "GET" && /^\/api\/organizations\/[^/]+\/code_artifacts$/.test(p)) {
+    const q = url.searchParams;
+    const typeFilter = (q.get("type") || "").trim().toLowerCase();
+    const limit = Math.min(Math.max(Number(q.get("limit")) || 100, 1), 500);
+    let rows = artifactService.artifacts.listArtifacts();
+    if (typeFilter) {
+      rows = rows.filter(
+        (row) =>
+          String(row.type_slug || "").toLowerCase() === typeFilter ||
+          String(row.type_title || "").toLowerCase() === typeFilter,
+      );
+    }
+    return json(res, {
+      data: rows.slice(0, limit).map((row) => ({
+        id: `cart_${row.id}`,
+        slug: row.id,
+        name: row.title,
+        type: { slug: row.type_slug, title: row.type_title },
+        owner: { account_uuid: ACCOUNT.uuid, email_address: ACCOUNT.email },
+        read_mode: "org",
+        updated_at: row.updated_at,
+      })),
+      next_page: null,
+    });
+  }
+  const deleteCodeArtifact = p.match(/^\/api\/organizations\/[^/]+\/code_artifacts\/([^/]+)$/);
+  if (method === "DELETE" && deleteCodeArtifact) {
+    const rawId = decodeURIComponent(deleteCodeArtifact[1]).replace(/^cart_/i, "");
+    const existing = artifactService.artifacts.listArtifacts().find((row) => row.id.toLowerCase() === rawId.toLowerCase());
+    if (!existing) return json(res, { error: { type: "not_found_error" } }, 404);
+    artifactService.artifacts.deleteArtifact(existing.id);
+    return json(res, { ok: true });
   }
   // /api/frame/frames[/external] 已由 mockApi 开头的 artifactService.handleFrameApi 处理。
   const notifications = p.match(/^\/api\/organizations\/([^/]+)\/notification\/preferences$/);
@@ -3528,6 +3614,7 @@ function handle(req, res, hostHeader) {
       }
       if (projectApi.handleChannels(req, res, url, url.pathname.replace(/\/+$/, ""))) return;
       if (remoteBridge.handleBridgeApi(req, res, url, "https://api.anthropic.com")) return;
+      if (handleDesignApi(req, res, url.pathname.replace(/\/+$/, ""))) return;
       if (req.method === "GET" && url.pathname === "/v1/code/github/org-connection/installations-status") {
         return json(res, { installations: [], org_connection: null, connected: false, viewer: null });
       }

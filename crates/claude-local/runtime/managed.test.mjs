@@ -820,9 +820,17 @@ test("clean managed runtime uses synthetic bootstrap and configured catalogs wit
     assert.deepEqual(result.json.gated_imports, {});
     assert.deepEqual(result.json.current_user_access.features, [
       { feature: "cobalt_plinth", status: "available" },
+      { feature: "cobalt_plinth_juniper", status: "available" },
+      { feature: "cobalt_plinth_bramble", status: "available" },
+      { feature: "cobalt_plinth_gorse", status: "available" },
+      { feature: "cobalt_plinth_fescue", status: "available" },
+      { feature: "cobalt_plinth_org_sharing", status: "available" },
+      { feature: "cobalt_plinth_presence", status: "available" },
       { feature: "wiggle", status: "available" },
       { feature: "mcp_artifacts", status: "available" },
     ]);
+    assert.equal(result.json.activeOrganization.settings.cobalt_plinth_bramble_enabled, true);
+    assert.equal(result.json.activeOrganization.settings.cobalt_plinth_gorse_enabled, true);
     assert.equal(result.json.activeOrganization.uuid, result.json.resolved_org_uuid);
     assert.equal(result.json.activeOrganization.uuid, result.json.account.organization_uuid);
     assert.equal(result.json.account.memberships[0].organization.uuid, result.json.activeOrganization.uuid);
@@ -2384,6 +2392,60 @@ test("Artifacts proxy enforces MCP origin/subdomain auth, raw preview isolation,
   assert.equal(viewer.status, 200);
   assert.match(viewer.bytes.toString("utf8"), new RegExp(`data-frame-uuid="${slug}"`));
   assert.match(viewer.bytes.toString("utf8"), new RegExp(`data-frame-uchost="${slug}\\.claudeusercontent\\.com"`));
+});
+
+test("managed proxy serves Design System endpoints, org code_artifacts, and /v1/design stubs", async () => {
+  const DS_SLUG = "23336be2-ea67-47fa-abc1-ead8c645a326";
+
+  // 1. 通过官方 Design System 类型 slug 创建并查询实例列表与组织默认
+  const created = await request(service, `/api/frame/types/${DS_SLUG}/create?org=local`, {
+    host: "claude.ai",
+    body: { title: "Managed Brand System" },
+  });
+  assert.equal(created.status, 200);
+  assert.equal(created.json.type_slug, DS_SLUG);
+  const dsId = created.json.id;
+
+  const setDefault = await request(service, `/api/frame/types/${DS_SLUG}/default/org?org=local`, {
+    host: "claude.ai",
+    method: "PUT",
+    body: { artifact_slug: dsId },
+  });
+  assert.equal(setDefault.status, 200);
+  assert.equal(setDefault.json.default, dsId);
+
+  const defaults = await request(service, "/api/frame/types/defaults?org=local", { host: "claude.ai" });
+  assert.equal(defaults.status, 200);
+  assert.equal(defaults.json.can_set, true);
+  assert.ok(defaults.json.defaults.some((entry) => entry.artifact.slug === dsId && entry.type.slug === DS_SLUG));
+
+  const instances = await request(service, `/api/frame/types/${DS_SLUG}/instances?org=local`, { host: "claude.ai" });
+  assert.equal(instances.status, 200);
+  assert.equal(instances.json.default, dsId);
+  assert.ok(instances.json.instances.some((row) => row.slug === dsId && row.is_default === true));
+
+  // 2. 管理页 /api/organizations/:org/code_artifacts 返回设计系统并支持删除
+  const codeArtifacts = await request(service, `/api/organizations/local/code_artifacts?type=${DS_SLUG}`, { host: "claude.ai" });
+  assert.equal(codeArtifacts.status, 200);
+  assert.ok(codeArtifacts.json.data.some((row) => row.slug === dsId && row.id === `cart_${dsId}`));
+
+  // 3. /v1/design/* 兼容桩在 claude.ai 与 api.anthropic.com 上均返回有效响应
+  for (const host of ["claude.ai", "api.anthropic.com"]) {
+    const gate = await request(service, "/v1/design/move-gate", { host });
+    assert.equal(gate.status, 200);
+    assert.equal(gate.json.gate, "not_offered");
+    const projects = await request(service, "/v1/design/projects?filter=mine&page_size=1", { host });
+    assert.equal(projects.status, 200);
+    assert.deepEqual(projects.json.projects, []);
+  }
+
+  // 清理测试设计系统
+  const del = await request(service, `/api/organizations/local/code_artifacts/cart_${dsId}`, {
+    host: "claude.ai",
+    method: "DELETE",
+  });
+  assert.equal(del.status, 200);
+  assert.equal(del.json.ok, true);
 });
 
 test("Remote Control bridge enables opt-in mobile server, exposes pairing info, and routes Desktop bridge APIs", async () => {
