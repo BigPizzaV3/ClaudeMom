@@ -1,7 +1,13 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { SECRET_MASK, claudeState, compareVersions, configInputText, configValues, emptyProfile, extensionRuntimeNote, formatWindow, hostOf, localizedText, normalizeModels, parseConfigInput, profileProblem, setupSteps, templateLabel, type ClaudeStatus, type ExtensionConfigField, type ExtensionInfo } from "./model.ts";
+import {
+  claudeState, compareVersions, configInputText, configValues, countUnlockedCapabilities,
+  desktopLaunchReady, emptyProfile, extensionRuntimeNote, extensionsPage, formatWindow, hostOf,
+  LINUX_MODE_LABEL, localizedText, normalizeModels, parseConfigInput, platformForStatus,
+  profileProblem, SECRET_MASK, settingsVisibility, setupSteps, showStatusWarning, showVoiceSettings,
+  sideModeLabel, supportsOneP, templateLabel, type ClaudeStatus, type ExtensionConfigField, type ExtensionInfo,
+} from "./model.ts";
 
 const status = (patch: Partial<ClaudeStatus> = {}): ClaudeStatus => ({
   supported: true, sourceApp: "", version: "1.0", claudeRunning: false, running: false, connected: false,
@@ -57,6 +63,11 @@ test("窗口显示", () => {
   assert.equal(formatWindow(1_000_000), "1M");
   assert.equal(formatWindow(1_100_000), "1.1M");
   assert.equal(formatWindow(400_000), "400k");
+});
+
+test("改 Claude 显示名只提交本次补丁", () => {
+  const app = readFileSync(new URL("./ClaudeMomApp.tsx", import.meta.url), "utf8");
+  assert.match(app, /invoke<CommandResult<ClaudeStatus>>\("claude_local_configure_patch", \{ patch \}\)/);
 });
 
 test("前端调用的命令都在后端注册了", () => {
@@ -154,4 +165,112 @@ test("QR encoder produces valid ISO 18004 matrices with finder/timing patterns a
   const svg = qrSvgData(url, 2);
   assert.equal(svg.viewBoxSize, qr.size + 4);
   assert.ok(svg.path.startsWith("M2,2h1v1h-1z"));
+});
+
+const linuxCapabilities = { platform: "linux", supportsOneP: false, supportsExtensions: false, supportsLocalization: false, supportsDictation: false, canLaunchThreeP: true, profileBlocked: false };
+const macosCapabilities = { platform: "macos", supportsOneP: true, supportsExtensions: true, supportsLocalization: true, supportsDictation: true, canLaunchThreeP: true, profileBlocked: false };
+
+test("settingsVisibility gates full-mode, capabilities, voice, desktop behavior, sessions, account, and certificates sections", () => {
+  assert.deepEqual(
+    settingsVisibility(status({ capabilities: linuxCapabilities, config: { ...status().config, threePMode: false } })),
+    {
+      fullMode: false, recordedMode: false, capabilitiesTab: false, voice: false,
+      desktopBehavior: false, sessions: false, accountAppearance: false, certificates: false,
+    },
+  );
+  assert.deepEqual(
+    settingsVisibility(status()),
+    {
+      fullMode: true, recordedMode: true, capabilitiesTab: true, voice: true,
+      desktopBehavior: true, sessions: true, accountAppearance: true, certificates: true,
+    },
+  );
+  assert.deepEqual(
+    settingsVisibility(status({ config: { ...status().config, threePMode: true } })),
+    {
+      fullMode: true, recordedMode: false, capabilitiesTab: true, voice: true,
+      desktopBehavior: true, sessions: true, accountAppearance: true, certificates: true,
+    },
+  );
+  assert.deepEqual(
+    settingsVisibility(status({ capabilities: { ...macosCapabilities, supportsDictation: false } })),
+    {
+      fullMode: true, recordedMode: true, capabilitiesTab: true, voice: false,
+      desktopBehavior: true, sessions: true, accountAppearance: true, certificates: true,
+    },
+  );
+});
+
+test("supportsOneP, sideModeLabel, and countUnlockedCapabilities avoid first-paint flashes while pending or on Linux", () => {
+  assert.equal(supportsOneP(undefined, null), false);
+  assert.equal(supportsOneP("linux", null), false);
+  assert.equal(supportsOneP("macos", null), true);
+  assert.equal(supportsOneP("windows", null), true);
+  assert.equal(supportsOneP("macos", status({ capabilities: linuxCapabilities })), false);
+  assert.equal(supportsOneP(undefined, status({ capabilities: macosCapabilities })), true);
+
+  assert.equal(sideModeLabel(undefined, null), "");
+  assert.equal(sideModeLabel("linux", null), LINUX_MODE_LABEL);
+  assert.equal(sideModeLabel("macos", null), "录制版（登录模式）");
+  assert.equal(sideModeLabel("windows", null), "录制版（登录模式）");
+  assert.equal(sideModeLabel("macos", status({ config: { ...status().config, threePMode: true } })), "本机版（3P）");
+  assert.equal(sideModeLabel("windows", status({ config: { ...status().config, threePMode: false } })), "录制版（登录模式）");
+  assert.equal(sideModeLabel(undefined, status({ capabilities: linuxCapabilities })), LINUX_MODE_LABEL);
+  assert.equal(sideModeLabel(undefined, status({ capabilities: macosCapabilities, config: { ...status().config, threePMode: true } })), "本机版（3P）");
+  assert.equal(sideModeLabel("macos", status({ capabilities: linuxCapabilities })), LINUX_MODE_LABEL);
+
+  const loadedConfig = {
+    ...status().config,
+    localization: true, voiceInput: true, computerUse: true,
+    quickWrite: true, simulator: true, artifactApps: true, builtinBrowser: true, sideSessions: true, remoteControl: true,
+  };
+  assert.equal(countUnlockedCapabilities(loadedConfig, false), 0);
+  assert.equal(countUnlockedCapabilities(loadedConfig, true), 11);
+});
+
+test("Linux first run shows one upstream warning and preserves independent diagnostics", () => {
+  const linux = status({ capabilities: linuxCapabilities });
+  const steps = setupSteps(linux, null);
+  assert.equal(showStatusWarning({ ...linux, warning: "需要上游", warningIsUpstream: true }, steps), false);
+  assert.equal(showStatusWarning({ ...linux, warning: "无法读取 app.asar" }, steps), true);
+  assert.equal(showStatusWarning({ ...linux, warning: "需要上游", warningIsUpstream: true }, []), true);
+});
+
+test("Linux 本机版只显示 3p 能力，并识别待恢复的 Profile", () => {
+  const linux = status({
+    caTrusted: false,
+    capabilities: linuxCapabilities,
+  });
+  const upstream = { ...emptyProfile(), baseUrl: "https://api.example.com", model: "test" };
+  assert.equal(LINUX_MODE_LABEL, "Linux 本机版（3p 模式）");
+  assert.deepEqual(setupSteps(linux, { ...upstream, apiFormat: "openai_responses", baseUrl: "https://provider.example/v1" }), []);
+  assert.equal(showVoiceSettings(linux), false);
+  assert.equal(showVoiceSettings(status()), true);
+  assert.deepEqual(setupSteps(linux, upstream), []);
+  assert.equal(desktopLaunchReady(linux), true);
+  const blocked = { ...linux, localProcess: false, capabilities: { ...linux.capabilities!, profileBlocked: true } };
+  assert.equal(desktopLaunchReady(blocked), false);
+  assert.deepEqual(claudeState(blocked, null), { text: "Claude 配置暂不可用", tone: "warn" });
+  assert.equal(desktopLaunchReady({ ...linux, pendingProfileRestore: true }), false);
+  assert.equal(desktopLaunchReady({ ...linux, capabilities: { ...linux.capabilities!, canLaunchThreeP: false } }), false);
+  assert.equal(claudeState({ ...linux, pendingProfileRestore: true }, null).text, "需要停止并恢复 Claude 配置");
+  assert.deepEqual(
+    claudeState({ ...linux, pendingProfileRestore: true, running: true, localProcess: false }, null),
+    { text: "需要停止并恢复 Claude 配置", tone: "warn" },
+  );
+  assert.deepEqual(
+    claudeState({ ...linux, pendingProfileRestore: true, running: true, claudeRunning: true, localProcess: true }, null),
+    { text: "运行中", tone: "ok" },
+  );
+});
+
+test("Extensions resolves independently after an initial status failure", () => {
+  const failedStatus = null;
+  assert.equal(extensionsPage(platformForStatus(undefined, failedStatus)).kind, "loading");
+  for (const platform of ["macos", "windows"]) {
+    assert.equal(extensionsPage(platformForStatus(platform, failedStatus)).kind, "manager");
+  }
+  assert.deepEqual(extensionsPage(platformForStatus("linux", failedStatus)), {
+    kind: "notice", hint: "Linux 的 3p 模式使用 Claude 自带的界面，不加载 ClaudeMom 扩展。",
+  });
 });

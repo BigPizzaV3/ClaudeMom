@@ -1,6 +1,6 @@
 # ClaudeMom
 
-**不用 Claude 账号！把 API Key 变成登录模式，Claude 桌面版全功能解锁（汉化 / 语音 / 电脑控制）**
+**用自己的 API Key 连接 Claude 桌面版。macOS / Windows 提供完整功能模式，Linux 使用 3p 网关。**
 
 <img src="docs/images/cover.jpg" alt="ClaudeMom" width="640">
 
@@ -9,7 +9,7 @@ Claude 桌面版一直有两种用法：
 - **登录官方账号**：完整功能，Chat / Code / Cowork、电脑控制、语音输入都在
 - **填 API Key（第三方 / 3p 模式）**：能用，但很多功能入口直接没了
 
-ClaudeMom 是一种**新的接入方式**：在本机把你的 API Key **变成「登录模式」**。Claude 桌面版看到的是一个已登录的账号，界面和功能都是登录版的；实际的模型请求走你自己的 Base URL + Key。
+在 macOS / Windows 上，ClaudeMom 提供一种**新的接入方式**：在本机把你的 API Key **变成「登录模式」**。Claude 桌面版看到的是一个已登录的账号，界面和功能都是登录版的；实际的模型请求走你自己的 Base URL + Key。在 Linux 上，ClaudeMom 通过本机 3p 网关接入官方 Claude Desktop，支持 Anthropic Messages 与 OpenAI Responses 上游。
 
 不需要 Claude 账号，不改原版应用，不动官方登录态，官方 App 照常更新。
 
@@ -17,7 +17,7 @@ ClaudeMom 是一种**新的接入方式**：在本机把你的 API Key **变成�
 
 友情链接：<a href="https://linux.do">LINUX DO</a>
 
-## 三种接入方式对比
+## 三种接入方式对比（macOS / Windows）
 
 | | 登录官方账号 | API Key（3p 模式） | **ClaudeMom** |
 |---|---|---|---|
@@ -27,11 +27,11 @@ ClaudeMom 是一种**新的接入方式**：在本机把你的 API Key **变成�
 | 电脑控制 / 语音输入 | ✅ | ❌ | **✅** |
 | 中文界面 | ✅ 但是不敢开 | ❌ | **✅** |
 
-## 原理
+## 原理（macOS / Windows 完整模式）
 
 本地起一个兼容服务，接管 Claude 桌面版的账号和功能请求：账号信息、功能开关按「已登录」返回，对话请求转发到你配置的上游。证书只在本机生效，随时可以取消信任。
 
-## 功能
+## macOS / Windows 完整模式功能
 
 - **登录模式体验**：Chat / Code / Cowork 三个页签都能用，是原版客户端，不是网页套壳
 - **多组上游**：每组一个 Base URL + Key，支持 Anthropic Messages 和 OpenAI Responses，随时切换，可拉取模型列表
@@ -48,10 +48,30 @@ ClaudeMom 是一种**新的接入方式**：在本机把你的 API Key **变成�
 
 ## 使用
 
+### macOS / Windows
+
 1. 先装好官方 Claude Desktop 和 Node.js 22+
 2. 打开 ClaudeMom，第一次按提示信任本地证书（只在本机生效）
 3. 添加上游（或从 cc-switch 导入），选默认模型
 4. 点「启动 Claude」，进去就是登录版界面
+
+### Linux 3p 网关
+
+Linux 目前只提供 3p 网关模式，在 Ubuntu 24.04 amd64 上使用官方 `claude-desktop 6.28899.6` amd64 `.deb` 验证过。安装 Node.js 22 或更新版本，在 ClaudeMom 里添加上游、选好默认模型，再点「启动 Claude」。3p 网关支持 Anthropic Messages 和 OpenAI Responses，无需配置系统证书。
+
+意外中断后，重新打开 ClaudeMom 会尝试重连或恢复配置。系统托盘可用时，关窗会把 ClaudeMom 收到托盘，网关继续运行。要回到窗口，可以从托盘菜单选「显示 ClaudeMom」，也可以再启动一次 ClaudeMom。要退出，从托盘菜单选「退出（同时停止本地服务）」；没有可用托盘时，直接关窗就会退出。
+
+点「停止」或退出 ClaudeMom 都会结束受管的 Claude Desktop 并恢复原 Profile。如果原有配置库有备份，且运行中的网关配置库已被改动，ClaudeMom 会保留当前配置，并将原备份归档到 `Claude-3p` 目录下的 `configLibrary.claude-local-conflict-*`。
+
+在 Ubuntu 上装好 Rust 后，可以从源码打包：
+
+```bash
+sudo apt update
+sudo apt install build-essential pkg-config libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev patchelf libssl-dev
+cd apps/claude-mom
+npm ci
+npm run tauri -- build --bundles deb
+```
 
 ### 上游协议
 
@@ -89,10 +109,11 @@ node scripts/relaunch-local.mjs    # 构建并重启本地实例（在仓库根�
 核心的 Node 测试：`cd crates/claude-local/runtime && node --test managed.test.mjs proxy.test.mjs`
 （需要本地测试证书：`scripts/gen-ca.sh`）。
 
-协议转换和请求转发测试不需要证书，在 macOS / Windows 上均可运行：
+协议转换和请求转发测试不需要证书，在 Linux / macOS / Windows 上均可运行：
 
 ```bash
-node --test crates/claude-local/runtime/responses.test.mjs crates/claude-local/runtime/gateway.test.mjs
+cd crates/claude-local/runtime
+node --test gateway-only.test.mjs gateway.test.mjs responses.test.mjs
 ```
 
 ## 许可
