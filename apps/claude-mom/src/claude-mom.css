@@ -1130,3 +1130,6 @@ button.cm-update-chip:hover { background: var(--cm-accent); color: #fff; }
   .cm-feat-sub-grid { grid-template-columns: 1fr; }
   .cm-mode-grid { grid-template-columns: 1fr; }
 }
+
+/* Linux 由 GTK 原生标题栏负责窗口拖动。 */
+.cm-linux .cm-toolbar, .cm-linux .cm-side-head { cursor: default; }

@@ -39,6 +39,10 @@ pub struct Upstream {
 }
 
 impl Upstream {
+    pub fn fingerprint(&self) -> Value {
+        upstream_fingerprint_value(self)
+    }
+
     pub fn ready(&self) -> bool {
         !self.root.trim().is_empty() && !self.default_model.trim().is_empty()
     }
@@ -63,19 +67,17 @@ pub trait Host: Send + Sync {
     /// 参与配置指纹的上游状态：变了就要重启本地服务。默认用预览上游（失败时为空）。
     fn upstream_fingerprint(&self, config: &ClaudeLocalSettings) -> Value {
         self.preview_upstream(config)
-            .map(|upstream| {
-                serde_json::json!({
-                    "root": upstream.root,
-                    "apiFormat": upstream.api_format,
-                    "token": sha_hex(&upstream.token),
-                    "model": upstream.default_model,
-                    "small": upstream.small_model,
-                    "models": upstream.models,
-                    "windows": upstream.model_windows,
-                    "window": upstream.default_window,
-                })
-            })
+            .map(|upstream| upstream_fingerprint_value(&upstream))
             .unwrap_or(Value::Null)
+    }
+
+    /// 已准备好上游时可复用其指纹；已有宿主保留自定义指纹的语义。
+    fn prepared_upstream_fingerprint(
+        &self,
+        config: &ClaudeLocalSettings,
+        _upstream: &Upstream,
+    ) -> Value {
+        self.upstream_fingerprint(config)
     }
 
     /// 设置里没写时，Code 页签是否和命令行共用 `~/.claude`（见 [`ClaudeLocalSettings::code_share_home`]）。
@@ -111,6 +113,20 @@ pub trait Host: Send + Sync {
 
     /// 诊断日志；默认丢弃。
     fn diagnostic(&self, _event: &str, _detail: Value) {}
+}
+
+pub(crate) fn upstream_fingerprint_value(upstream: &Upstream) -> Value {
+    serde_json::json!({
+        "root": upstream.root,
+        "apiFormat": upstream.api_format,
+        "token": sha_hex(&upstream.token),
+        "model": upstream.default_model,
+        "small": upstream.small_model,
+        "models": upstream.models,
+        "modelNames": upstream.model_names,
+        "windows": upstream.model_windows,
+        "window": upstream.default_window,
+    })
 }
 
 fn sha_hex(text: &str) -> String {

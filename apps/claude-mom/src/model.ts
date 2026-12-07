@@ -273,13 +273,27 @@ export function compareVersions(a: string, b: string): number {
   return 0;
 }
 
+export type ClaudeCapabilities = {
+  platform: string;
+  profileBlocked: boolean;
+  supportsOneP: boolean;
+  supportsExtensions: boolean;
+  supportsLocalization: boolean;
+  supportsDictation: boolean;
+  canLaunchThreeP: boolean;
+};
+
+export const LINUX_MODE_LABEL = "Linux 本机版（3p 模式）";
+
 export type ClaudeStatus = {
+  capabilities?: ClaudeCapabilities;
   supported: boolean;
   sourceApp: string;
   version: string;
   claudeRunning: boolean;
   running: boolean;
   localProcess?: boolean;
+  pendingProfileRestore?: boolean;
   connected: boolean;
   port?: number | null;
   caReady: boolean;
@@ -294,6 +308,7 @@ export type ClaudeStatus = {
   models: string[];
   contextWindow?: number | null;
   warning?: string | null;
+  warningIsUpstream?: boolean;
   needsRestart: boolean;
 };
 
@@ -352,17 +367,103 @@ export function normalizeModels(models: string[], primary = ""): string[] {
 
 export type Tone = "ok" | "warn" | "off" | "busy";
 
+/** 优先使用独立的平台查询，读取配置失败时仍可检查更新。 */
+export function platformForStatus(hostPlatform: string | undefined, status: ClaudeStatus | null): string | undefined {
+  return hostPlatform ?? status?.capabilities?.platform;
+}
+
+/** 宿主是否支持完整 1p 登录模式：仅在状态能力或宿主平台已确认支持时返回 true，避免 Linux 首帧闪烁。 */
+export function supportsOneP(platform: string | undefined, status: ClaudeStatus | null): boolean {
+  if (status?.capabilities) return status.capabilities.supportsOneP;
+  return platform !== undefined && platform !== "linux";
+}
+
+/** 底栏与侧栏的运行模式标签：平台与状态能力均未就绪时留空，避免首帧闪出错误模式。 */
+export function sideModeLabel(platform: string | undefined, status: ClaudeStatus | null): string {
+  if (platform === undefined && !status?.capabilities) return "";
+  if (!supportsOneP(platform, status)) return LINUX_MODE_LABEL;
+  return status?.config.threePMode ? "本机版（3P）" : "录制版（登录模式）";
+}
+
+/** 已开启的 1p/18.x 桌面能力数：Linux 3p 下恒为 0。 */
+export function countUnlockedCapabilities(config: ClaudeConfig | undefined, fullMode = true): number {
+  if (!config || !fullMode) return 0;
+  const flags = [
+    config.localization && !config.threePMode,
+    config.voiceInput && !config.threePMode,
+    (config.cowork ?? true) && !config.threePMode,
+    (config.hubHome ?? true) && !config.threePMode,
+    config.computerUse,
+    config.quickWrite === true,
+    config.simulator === true,
+    config.artifactApps === true,
+    config.builtinBrowser === true,
+    config.sideSessions === true,
+    config.remoteControl === true,
+  ];
+  return flags.filter(Boolean).length;
+}
+
+/** 状态暂不可读时仍可按宿主平台打开扩展页。 */
+export function extensionsPage(platform: string | undefined, supportsExtensions?: boolean) {
+  if (!platform && supportsExtensions === undefined) return { kind: "loading" } as const;
+  if (supportsExtensions ?? (platform === "macos" || platform === "windows")) return { kind: "manager" } as const;
+  return { kind: "notice", hint: "Linux 的 3p 模式使用 Claude 自带的界面，不加载 ClaudeMom 扩展。" } as const;
+}
+
+/** 仅在编入本地听写时显示语音设置。 */
+export function showVoiceSettings(status: ClaudeStatus): boolean {
+  return status.capabilities?.supportsDictation ?? true;
+}
+
+/** Claude 设置页与能力页各区块可见性：Linux 3p 不展示能力页、完整模式、录制模板、自动接管、会话同步、模拟账号与证书选项；语音设置跟随本地听写支持状态。 */
+export function settingsVisibility(status: ClaudeStatus) {
+  const fullMode = status.capabilities?.supportsOneP ?? true;
+  const recordedMode = fullMode && !status.config.threePMode;
+  return {
+    fullMode,
+    recordedMode,
+    capabilitiesTab: fullMode,
+    voice: showVoiceSettings(status),
+    desktopBehavior: fullMode,
+    sessions: fullMode,
+    accountAppearance: fullMode,
+    certificates: fullMode,
+  };
+}
+
+/** 检查启动所需的环境与 Profile 归属。 */
+export function desktopLaunchReady(status: ClaudeStatus | null): boolean {
+  if (!status?.supported || !status.nodeAvailable) return false;
+  const caps = status.capabilities;
+  if (status.pendingProfileRestore || caps?.profileBlocked) return false;
+  if (caps && (!caps.supportsOneP || status.config.threePMode)) return caps.canLaunchThreeP;
+  return status.caTrusted || Boolean(status.config.threePMode);
+}
+
 /** 顶部状态条：一句话 + 色调。 */
 export function claudeState(status: ClaudeStatus | null, busy: string | null): { text: string; tone: Tone } {
   if (busy === "launch") return { text: "正在启动…", tone: "busy" };
   if (busy === "stop") return { text: "正在停止…", tone: "busy" };
   if (!status) return { text: "正在检测 Claude…", tone: "busy" };
+  if (status.pendingProfileRestore && (!status.running || !status.localProcess)) {
+    return { text: "需要停止并恢复 Claude 配置", tone: "warn" };
+  }
+  if (status.capabilities?.profileBlocked) return { text: "Claude 配置暂不可用", tone: "warn" };
   if (!status.supported) return { text: "没有找到 Claude Desktop", tone: "warn" };
   if (status.connected) return { text: "已连接", tone: "ok" };
   if (status.claudeRunning && status.localProcess) return { text: "运行中", tone: "ok" };
   if (status.claudeRunning) return { text: "Claude 已打开，但没有经 ClaudeMom 启动", tone: "warn" };
   if (status.running) return { text: "本地服务已就绪", tone: "ok" };
   return { text: "未启动", tone: "off" };
+}
+
+/** 引导项已经提示缺少上游时，不再重复同一原因；保留独立的 Linux 诊断。 */
+export function showStatusWarning(status: ClaudeStatus | null, steps: ReadonlyArray<{ id: string }>): boolean {
+  if (!status?.warning) return false;
+  if (!steps.length) return true;
+  return status.capabilities?.supportsOneP === false &&
+    !(status.warningIsUpstream && steps.some((step) => step.id === "upstream"));
 }
 
 /** 启动前还差什么：按顺序列出，界面逐条给按钮。 */
@@ -373,7 +474,7 @@ export function setupSteps(status: ClaudeStatus | null, active: UpstreamProfile 
   if (!active || profileProblem(active)) steps.push({ id: "upstream", text: "先添加一组上游并选好默认模型" });
   if (!status.nodeAvailable) steps.push({ id: "node", text: "需要 Node.js（支持 fetch 与 WebSocket 的版本）" });
   // 第三方模式下 Claude 不经代理，不需要信任本地证书。
-  if (!status.caTrusted && !status.config.threePMode) steps.push({ id: "trust", text: "首次使用需要信任本地证书" });
+  if ((status.capabilities?.supportsOneP ?? true) && !status.caTrusted && !status.config.threePMode) steps.push({ id: "trust", text: "首次使用需要信任本地证书" });
   return steps;
 }
 
