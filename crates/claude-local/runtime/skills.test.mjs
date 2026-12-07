@@ -328,6 +328,31 @@ test("handleSkillApi returns 500 for unexpected IO errors and 413 for oversized 
     assert.equal(hugeUploadBody.type, "error");
     assert.equal(hugeUploadBody.error.code, "skill_too_large");
 
+    // JSON POST 路由内部发生未预期异常返回对应路由的 500 错误码
+    const dupErrRes = await fetch(`${server.baseUrl}/skills/duplicate-skill`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ skill_id: "any", new_name: "copy-pack" }),
+    });
+    assert.equal(dupErrRes.status, 500);
+    const dupErrBody = await dupErrRes.json();
+    assert.equal(dupErrBody.type, "error");
+    assert.equal(dupErrBody.error.code, "skill_duplicate_failed");
+
+    // JSON POST 路由超过 readJson 上限（4MB）返回 413 skill_too_large（而非 400 invalid_body）
+    const jsonPrefix = '{"skill_id":"';
+    const jsonSuffix = '"}';
+    const hugeJsonBody = `${jsonPrefix}${"a".repeat(4 * 1024 * 1024 + 1 - jsonPrefix.length - jsonSuffix.length)}${jsonSuffix}`;
+    const hugeJsonRes = await fetch(`${server.baseUrl}/skills/duplicate-skill`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: hugeJsonBody,
+    });
+    assert.equal(hugeJsonRes.status, 413);
+    const hugeJsonBodyResp = await hugeJsonRes.json();
+    assert.equal(hugeJsonBodyResp.type, "error");
+    assert.equal(hugeJsonBodyResp.error.code, "skill_too_large");
+
     // 恢复正常后同一服务继续可用
     failDiscovery = false;
     const okListRes = await fetch(`${server.baseUrl}/skills/list-skills`);
