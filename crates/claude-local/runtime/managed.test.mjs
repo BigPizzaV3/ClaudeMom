@@ -13,7 +13,7 @@ import tls from "node:tls";
 import zlib from "node:zlib";
 import { fileURLToPath } from "node:url";
 import { after, before, test } from "node:test";
-import { decode, get, asMsg, asStr, ld, vi } from "./rpc.mjs";
+import { decode, get, all, asMsg, asStr, asBool, ld, vi, frame, requestMessages } from "./rpc.mjs";
 import { createOfficialAssets, loadCoworkSystemPrompt } from "./official-assets.mjs";
 import { createStateStore } from "./page-state.mjs";
 import { createGatewayStreamParser, dropUnroutedModels, gatewayBetaHeader, gatewayBody, gatewayHttpError, isLocalNetworkHost, isPrivateFile, gatewayModel, gatewayTarget, localSessionKey, mergePoolModels, modelLabel, modelSelectors, modelWindow, opencodeSessionHeaders, planProfile, requestSessionId, runtimeConfig } from "./runtime.mjs";
@@ -2577,4 +2577,61 @@ test("managed desktop features unlock Quick Write, Watch Record, Simulator, Arti
   } finally {
     await stop(inst);
   }
+});
+
+test("REST and RPC stay consistent on delete_many, mixed-history search, and starred/archived state", async () => {
+  const host = "claude.ai";
+  const org = "/api/organizations/local";
+  const rpc = (name, body, type = "application/proto") => request(
+    service,
+    `/claudeai-rpc/anthropic.bard.api.v1alpha.ConversationService/${name}`,
+    { host, body, type },
+  );
+
+  // 1. 混合 RPC + REST 历史均能被 search/v2 搜到；delete_many 后 RPC ReadConversation 回 404 不重建。
+  const mixedId = crypto.randomUUID();
+  await request(service, `${org}/chat_conversations`, { host, body: { uuid: mixedId, name: "Mixed History" } });
+  await rpc("SendAndSettle", send(mixedId, "Zephyrneedle from RPC turn"));
+  await request(service, `${org}/chat_conversations/${mixedId}/completion`, { host, body: { prompt: "Amberneedle from REST turn" } });
+  for (const term of ["Zephyrneedle", "Amberneedle"]) {
+    const res = await request(service, `${org}/conversation/search/v2`, { host, body: { query: term } });
+    assert.equal(res.json.data.some((row) => row.conversation.uuid === mixedId), true, term);
+  }
+
+  const delRes = await request(service, `${org}/chat_conversations/delete_many`, {
+    host,
+    body: { conversation_uuids: [mixedId] },
+  });
+  assert.deepEqual(delRes.json.deleted, [mixedId]);
+  assert.equal((await rpc("ReadConversation", ld(1, mixedId))).status, 404);
+  assert.equal((await rpc("ReadConversationHistory", ld(1, mixedId))).status, 404);
+  const afterDel = await request(service, `${org}/chat_conversations`, { host });
+  assert.equal(afterDel.json.some((c) => c.uuid === mixedId), false);
+
+  // 2. REST 设置 is_starred / is_archived 后，ConversationService 详情与列表过滤一致。
+  const proj = (await request(service, `${org}/projects`, { host, body: { name: "RPC Sync Project" } })).json;
+  const convA = (await request(service, `${org}/chat_conversations`, { host, body: { name: "Chat A", project_uuid: proj.uuid } })).json;
+  const convB = (await request(service, `${org}/chat_conversations`, { host, body: { name: "Chat B", project_uuid: proj.uuid } })).json;
+
+  await request(service, `${org}/chat_conversations/${convA.uuid}`, { host, method: "PUT", body: { is_starred: true } });
+  await request(service, `${org}/chat_conversations/${convB.uuid}`, { host, method: "PUT", body: { is_archived: true } });
+
+  const convFieldsA = asMsg(get(asMsg(get(decode((await rpc("ReadConversation", ld(1, convA.uuid))).bytes), 2)), 2));
+  assert.equal(asBool(get(convFieldsA, 11)), true);
+  assert.equal(asBool(get(convFieldsA, 47)), false);
+
+  const convFieldsB = asMsg(get(asMsg(get(decode((await rpc("ReadConversation", ld(1, convB.uuid))).bytes), 2)), 2));
+  assert.equal(asBool(get(convFieldsB, 47)), true);
+
+  const listStarred = await rpc("ListConversations", Buffer.concat([vi(3, 1), ld(4, proj.uuid)]));
+  assert.deepEqual(all(decode(listStarred.bytes), 1).map((f) => asStr(get(asMsg(f), 1))), [convA.uuid]);
+  const listUnstarred = await rpc("ListConversations", Buffer.concat([vi(3, 0), ld(4, proj.uuid)]));
+  assert.deepEqual(all(decode(listUnstarred.bytes), 1), []);
+
+  const streamed = await rpc("StreamConversationList", frame(Buffer.alloc(0)), "application/connect+proto");
+  const streamedIds = all(asMsg(get(decode(requestMessages(streamed.bytes)[0]), 1)), 2).map((f) => asStr(get(asMsg(f), 1)));
+  assert.equal(streamedIds.includes(convA.uuid), true);
+  assert.equal(streamedIds.includes(convB.uuid), false);
+
+  await request(service, `${org}/projects/${proj.uuid}`, { host, method: "DELETE" });
 });

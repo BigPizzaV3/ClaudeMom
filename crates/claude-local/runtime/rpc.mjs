@@ -153,8 +153,8 @@ export function endFrame(trailers = {}) {
 export const ts = (d = new Date()) =>
   Buffer.concat([i64(1, BigInt(Math.floor(d.getTime() / 1000))), vi(2, d.getMilliseconds() * 1e6)]);
 
-/** Conversation{id,title,status,current_leaf_message_id,created_at,updated_at,project_id=14} */
-export function conversation({ id, title, status = 1, leaf, created, updated, model, projectId }) {
+/** Conversation{id=1,title=2,status=3,created_at=4,updated_at=5,model=6,current_leaf_message_id=7,is_starred=11,project_id=14,is_archived=47} */
+export function conversation({ id, title, status = 1, leaf, created, updated, model, projectId, isStarred = false, isArchived = false }) {
   return Buffer.concat([
     ld(1, id),
     title ? ld(2, title) : Buffer.alloc(0),
@@ -163,7 +163,9 @@ export function conversation({ id, title, status = 1, leaf, created, updated, mo
     updated ? ld(5, ts(updated)) : Buffer.alloc(0),
     model ? ld(6, ld(2, model)) : Buffer.alloc(0),
     leaf ? ld(7, leaf) : Buffer.alloc(0),
+    isStarred ? vi(11, 1) : Buffer.alloc(0),
     projectId ? ld(14, projectId) : Buffer.alloc(0),
+    vi(47, isArchived ? 1 : 0),
   ]);
 }
 
@@ -297,7 +299,7 @@ export function newConversationDefaultsResponse() {
   return Buffer.concat([ld(1, ncd), ld(2, ncd)]);
 }
 
-/** ListConversationsResponse{conversations=1 repeated Conversation, older_cursor=2} */
+/** ListConversationsResponse{conversations=1 repeated Conversation} */
 export const listConversationsResponse = (convs) =>
   Buffer.concat(convs.map((c) => ld(1, c)));
 

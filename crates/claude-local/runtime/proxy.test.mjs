@@ -14,6 +14,7 @@ import { fileURLToPath } from "node:url";
 import { crc32, gzipSync, gunzipSync } from "node:zlib";
 import { startupAssets } from "./scripts/patch-dictation-start.mjs";
 import { facadeFixture, recorderFixture } from "./scripts/fixtures/dictation-start.mjs";
+import { createStateStore } from "./page-state.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const gatewayRequests = [];
@@ -282,7 +283,7 @@ async function request(pathname, { host, body, type = "application/json", method
   }
 }
 
-async function requestText(host, pathname, headers = {}) {
+async function requestText(host, pathname, headers = {}, { method = "GET", body } = {}) {
   const connect = http.request({
     hostname: "127.0.0.1", port: proxyPort, method: "CONNECT", path: `${host}:443`,
   });
@@ -297,9 +298,18 @@ async function requestText(host, pathname, headers = {}) {
   const agent = new https.Agent({ keepAlive: false });
   agent.createConnection = () => secure;
   try {
+    const raw = body === undefined ? undefined : Buffer.isBuffer(body) ? body : Buffer.from(body);
     const result = await new Promise((resolve, reject) => {
       const req = https.request({
-        hostname: host, path: pathname, method: "GET", headers: { ...headers, connection: "close" }, agent,
+        hostname: host,
+        path: pathname,
+        method,
+        headers: {
+          ...headers,
+          ...(raw === undefined ? {} : { "content-length": raw.length }),
+          connection: "close",
+        },
+        agent,
       });
       req.on("error", reject);
       req.on("response", (response) => {
@@ -313,7 +323,7 @@ async function requestText(host, pathname, headers = {}) {
           body: Buffer.concat(chunks).toString("utf8"),
         }));
       });
-      req.end();
+      req.end(raw);
     });
     return result;
   } finally {
@@ -1539,4 +1549,111 @@ test("document navigations replay the app shell rather than logged-out landing s
     assert.match(result.body, /data-build-id="recorded-shell"/, navPath);
     assert.doesNotMatch(result.body, /^<html>redirect<\/html>$/, navPath);
   }
+});
+
+test("/chats shares, share_access, and chat_snapshots endpoints match Claude Desktop contracts", async () => {
+  const org = "/api/organizations/11111111-2222-4333-8444-555555555556";
+  const convId = crypto.randomUUID();
+  const snapId = crypto.randomUUID();
+
+  assert.deepEqual((await request(`${org}/shares`, { host: "claude.ai" })).body, []);
+  assert.deepEqual((await request(`${org}/chat_conversations/${convId}/shares`, { host: "claude.ai" })).body, []);
+  assert.deepEqual((await request(`${org}/chat_conversations/${convId}/share_access`, { host: "claude.ai" })).body, { people: [] });
+
+  for (const snapPath of [
+    `${org}/chat_snapshots/${snapId}?rendering_mode=messages`,
+    `/api/chat_snapshots/${snapId}?rendering_mode=messages`,
+  ]) {
+    const snap = await request(snapPath, { host: "claude.ai" });
+    assert.equal(snap.status, 404, snapPath);
+    assert.equal(snap.body.error.type, "not_found_error", snapPath);
+  }
+});
+
+test("/chats archive, star, filtering, search/v2, and bulk delete_many work and persist to disk", async () => {
+  const org = "/api/organizations/11111111-2222-4333-8444-555555555556";
+  const c1 = await request(`${org}/chat_conversations`, { host: "claude.ai", body: { name: "Aurora Borealis Notes" } });
+  const c2 = await request(`${org}/chat_conversations`, { host: "claude.ai", body: { name: "Database Migration Plan" } });
+  assert.equal(c1.status, 201);
+  assert.equal(c2.status, 201);
+
+  const compRes = await requestText(
+    "claude.ai",
+    `${org}/chat_conversations/${c2.body.uuid}/completion`,
+    { "content-type": "application/json" },
+    { method: "POST", body: JSON.stringify({ prompt: "Check the zeppelin telemetry index before cutover." }) },
+  );
+  assert.equal(compRes.status, 200);
+
+  // PUT 开关 is_archived / is_starred，并确认重启后状态保留且列表可按状态筛选。
+  const updated = await request(`${org}/chat_conversations/${c1.body.uuid}?rendering_mode=raw`, {
+    host: "claude.ai",
+    method: "PUT",
+    body: { is_starred: true, is_archived: true },
+  });
+  assert.equal(updated.status, 200);
+  assert.equal(updated.body.is_starred, true);
+  assert.equal(updated.body.is_archived, true);
+
+  const stateFile = path.join(dictationStateDir, "conversation-state.json");
+  const reloaded = new Map();
+  const warnings = [];
+  createStateStore(stateFile, reloaded, new Map(), (w) => warnings.push(w));
+  assert.deepEqual(warnings, []);
+  assert.equal(reloaded.get(c1.body.uuid)?.is_archived, true);
+  assert.equal(reloaded.get(c1.body.uuid)?.is_starred, true);
+
+  const activeV2 = await request(`${org}/chat_conversations_v2?limit=30&archived=false`, { host: "claude.ai" });
+  assert.equal(activeV2.body.data.some((c) => c.uuid === c1.body.uuid), false);
+  assert.equal(activeV2.body.data.some((c) => c.uuid === c2.body.uuid), true);
+  const archivedV2 = await request(`${org}/chat_conversations_v2?limit=30&archived=true`, { host: "claude.ai" });
+  assert.equal(archivedV2.body.data.some((c) => c.uuid === c1.body.uuid), true);
+  const starredV2 = await request(`${org}/chat_conversations_v2?limit=30&starred=true`, { host: "claude.ai" });
+  assert.equal(starredV2.body.data.some((c) => c.uuid === c1.body.uuid), true);
+
+  // POST /conversation/search/v2：排除已归档，支持标题与正文检索，空查询回空数组。
+  const emptySearch = await request(`${org}/conversation/search/v2`, { host: "claude.ai", body: { query: "  " } });
+  assert.deepEqual(emptySearch.body, { data: [], search_id: null, executed_mode: null });
+  const archivedSearch = await request(`${org}/conversation/search/v2`, { host: "claude.ai", body: { query: "borealis" } });
+  assert.deepEqual(archivedSearch.body.data, []);
+
+  await request(`${org}/chat_conversations/${c1.body.uuid}`, {
+    host: "claude.ai",
+    method: "PUT",
+    body: { is_archived: false, is_starred: false },
+  });
+  const titleSearch = await request(`${org}/conversation/search/v2`, { host: "claude.ai", body: { query: "borealis" } });
+  assert.equal(titleSearch.body.data.length, 1);
+  assert.equal(titleSearch.body.data[0].conversation.uuid, c1.body.uuid);
+  assert.deepEqual(titleSearch.body.data[0].title_matches, [{ start: 7, end: 15 }]);
+
+  const msgSearch = await request(`${org}/conversation/search/v2`, { host: "claude.ai", body: { query: "zeppelin" } });
+  assert.equal(msgSearch.body.data.length, 1);
+  assert.equal(msgSearch.body.data[0].conversation.uuid, c2.body.uuid);
+  assert.match(msgSearch.body.data[0].matched_snippet.text, /zeppelin/);
+
+  // POST /chat_conversations/delete_many：非法 body 回 400，合法请求批量删除且删除后 GET/PATCH 回 404 不重建。
+  const invalidDelete = await request(`${org}/chat_conversations/delete_many`, {
+    host: "claude.ai",
+    body: { conversation_uuids: "not-an-array" },
+  });
+  assert.equal(invalidDelete.status, 400);
+
+  const unknownId = crypto.randomUUID();
+  const bulkDeleted = await request(`${org}/chat_conversations/delete_many`, {
+    host: "claude.ai",
+    body: { conversation_uuids: [c1.body.uuid, unknownId, c2.body.uuid, c1.body.uuid] },
+  });
+  assert.equal(bulkDeleted.status, 200);
+  assert.deepEqual(bulkDeleted.body, { deleted: [c1.body.uuid, c2.body.uuid], failed: [unknownId], failed_error_codes: {} });
+
+  assert.equal((await request(`${org}/chat_conversations/${c1.body.uuid}`, { host: "claude.ai" })).status, 404);
+  assert.equal((await request(`${org}/chat_conversations/${unknownId}`, {
+    host: "claude.ai",
+    method: "PATCH",
+    body: { is_starred: true },
+  })).status, 404);
+
+  const afterStale = await request(`${org}/chat_conversations`, { host: "claude.ai" });
+  assert.equal(afterStale.body.some((c) => [c1.body.uuid, c2.body.uuid, unknownId].includes(c.uuid)), false);
 });

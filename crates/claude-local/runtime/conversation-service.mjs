@@ -14,7 +14,7 @@ import { StringDecoder } from "node:string_decoder";
 import { gatewayErrorText, gatewayHttpError, gatewayModel, gatewayTarget, opencodeSessionHeaders, runtimeConfig } from "./runtime.mjs";
 import { withProjectContext } from "./projects.mjs";
 import {
-  decode, get, asStr, asMsg, asInt, ld, vi,
+  decode, get, asStr, asMsg, asBool, asInt, ld, vi,
   requestMessages, frame, endFrame,
   conversation, message, displayGroup, contentBlock,
   conversationUpdate, contentBlockAppend, streamEvent,
@@ -214,11 +214,11 @@ function anthropicTurn(messages, model, tools, signal, onText, request = default
 }
 
 // ── 服务 ─────────────────────────────────────────────────────
-// deps: ensureConv(id) -> conv；listConvs() -> conv[]；log(...)
+// deps: ensureConv(id) -> conv；getConv(id) -> conv|null（只读查询，不新建幽灵会话）；listConvs() -> conv[]；log(...)
 // projectContext(conv) -> 项目要带给模型的上下文或 null；hasProject(uuid) -> 项目是否存在（见 projects.mjs）
-// conv 约定字段：uuid/name/created_at/updated_at/turns[]/nextIndex/leafMessageId/project_uuid
+// conv 约定字段：uuid/name/created_at/updated_at/turns[]/nextIndex/leafMessageId/project_uuid/is_starred/is_archived
 export function createConversationService({
-  ensureConv, listConvs, log, onChange = () => {}, request = defaultGatewayRequest,
+  ensureConv, getConv = ensureConv, listConvs, log, onChange = () => {}, request = defaultGatewayRequest,
   projectContext = () => null, hasProject = () => false, artifacts = null,
 }) {
   /** convId -> {res, convId, frames, closed, hb} */
@@ -275,10 +275,12 @@ export function createConversationService({
           model: conv.model,
           title: conv.name && conv.name !== "New conversation" ? conv.name : undefined,
           status: conv.turns.some((t) => !t.complete) ? 2 : 1, // RUNNING / IDLE
-          leaf,
+          leaf: leaf || conv.leafMessageId || conv.current_leaf_message_uuid || undefined,
           created: conv.created_at ? new Date(conv.created_at) : undefined,
           updated: conv.updated_at ? new Date(conv.updated_at) : undefined,
           projectId: conv.project_uuid,
+          isStarred: Boolean(conv.is_starred),
+          isArchived: Boolean(conv.is_archived),
         })
       : undefined;
     const live = conv.turns.find((t) => !t.complete);
@@ -294,10 +296,12 @@ export function createConversationService({
       model: c.model,
       title: c.name && c.name !== "New conversation" ? c.name : undefined,
       status: c.turns?.some((t) => !t.complete) ? 2 : 1,
-      leaf: c.leafMessageId || undefined,
+      leaf: c.leafMessageId || c.current_leaf_message_uuid || undefined,
       created: c.created_at ? new Date(c.created_at) : undefined,
       updated: c.updated_at ? new Date(c.updated_at) : undefined,
       projectId: c.project_uuid,
+      isStarred: Boolean(c.is_starred),
+      isArchived: Boolean(c.is_archived),
     });
   }
 
@@ -412,6 +416,8 @@ export function createConversationService({
           created: conv.created_at ? new Date(conv.created_at) : undefined,
           updated: new Date(conv.updated_at),
           projectId: conv.project_uuid,
+          isStarred: Boolean(conv.is_starred),
+          isArchived: Boolean(conv.is_archived),
         }),
         messages: [message({
           id: turn.asstId, convId: conv.uuid, role: "assistant", index: turn.asstIndex,
@@ -480,7 +486,7 @@ export function createConversationService({
 
   // ── 请求解析 ──
   const parseSendMessage = (msg) => {
-    const f = get(msg, 2); // PerformActionRequest field2 = send_message
+    const f = get(msg, 2); // PerformActionRequest / SendAndSettleRequest field2 = send_message
     if (!f || f.wire !== 2) return null;
     const sm = asMsg(f);
     return {
@@ -509,6 +515,13 @@ export function createConversationService({
     res.end(body);
   };
 
+  // Connect unary 错误体：前端按 HTTP 状态与 JSON code 映射为 Code.NotFound 等错误。
+  const unaryError = (res, status, code, message) => {
+    const body = Buffer.from(JSON.stringify({ code, message }), "utf8");
+    res.writeHead(status, { "content-type": "application/json", "content-length": body.length });
+    res.end(body);
+  };
+
   const streamHeaders = {
     "content-type": "application/connect+proto",
     "connect-protocol-version": "1",
@@ -528,7 +541,7 @@ export function createConversationService({
     switch (method) {
       case "StreamTimeline": {
         const convId = asStr(get(reqMsg, 1)) || "";
-        const conv = convId ? ensureConv(convId) : null;
+        const conv = convId ? getConv(convId) : null;
         const old = streams.get(convId);
         if (old) endStream(old);
         res.writeHead(200, streamHeaders);
@@ -561,8 +574,8 @@ export function createConversationService({
         }
         const header = parseActionHeader(reqMsg);
         const convId = header.conversationId || "";
-        const conv = convId ? ensureConv(convId) : null;
         const send = parseSendMessage(reqMsg);
+        const conv = convId ? (send ? ensureConv(convId) : getConv(convId)) : null;
         const stopField = get(reqMsg, 3); // stop_generation
         const selectedModel = get(reqMsg, 27); // SetConversationModel.model.identifier
         if (conv && send) {
@@ -592,18 +605,10 @@ export function createConversationService({
       case "SendAndSettle": {
         const header = parseActionHeader(reqMsg);
         const convId = header.conversationId || "";
-        const conv = convId ? ensureConv(convId) : null;
-        const sendField = get(reqMsg, 2);
-        if (conv && sendField && sendField.wire === 2) {
-          const sm = asMsg(sendField);
-          recordSend(conv, {
-            messageId: asStr(get(sm, 1)),
-            assistantMessageId: asStr(get(sm, 2)),
-            text: asStr(get(sm, 3)) ?? "",
-            parentMessageId: asStr(get(sm, 5)),
-            model: asStr(get(asMsg(get(sm, 7)), 2)),
-            projectId: asStr(get(sm, 9)),
-          });
+        const send = parseSendMessage(reqMsg);
+        const conv = convId ? (send ? ensureConv(convId) : getConv(convId)) : null;
+        if (conv && send) {
+          recordSend(conv, send);
           await ensureReply(conv);
           const ack = mutationAck({ sessionId: header.sessionId, version: header.version, applied: true });
           return unary(res, sendAndSettleResponse({ update: buildStateUpdate(conv), settled: true, ack }));
@@ -617,29 +622,40 @@ export function createConversationService({
 
       case "ReadConversation": {
         const convId = asStr(get(reqMsg, 1)) || "";
-        const conv = convId ? ensureConv(convId) : null;
-        return unary(res, readConversationResponse(conv ? buildStateUpdate(conv) : conversationUpdate({})));
+        const conv = convId ? getConv(convId) : null;
+        if (!conv) return unaryError(res, 404, "not_found", "conversation not found");
+        return unary(res, readConversationResponse(buildStateUpdate(conv)));
       }
 
       case "ReadConversationHistory": {
         const convId = asStr(get(reqMsg, 1)) || "";
-        const conv = convId ? ensureConv(convId) : null;
-        return unary(res, readHistoryResponse(conv ? buildStateUpdate(conv) : conversationUpdate({})));
+        const conv = convId ? getConv(convId) : null;
+        if (!conv) return unaryError(res, 404, "not_found", "conversation not found");
+        return unary(res, readHistoryResponse(buildStateUpdate(conv)));
       }
 
       case "ListConversations": {
         // ListConversationsRequest{older_cursor=1, limit=2, starred=3, project_id=4}
+        // 活动列表排除已归档会话（与 REST chat_conversations_v2?archived=false 一致）。
+        const starredField = get(reqMsg, 3);
+        const starred = starredField ? asBool(starredField) : undefined;
         const projectId = asStr(get(reqMsg, 4));
-        const convs = projectId ? listConvs().filter((c) => c.project_uuid === projectId) : listConvs();
+        let convs = listConvs().filter((c) => !c.is_archived);
+        if (projectId) convs = convs.filter((c) => c.project_uuid === projectId);
+        if (starred !== undefined) convs = convs.filter((c) => Boolean(c.is_starred) === starred);
+        convs.sort((a, b) => String(b.updated_at).localeCompare(String(a.updated_at)));
         return unary(res, listConversationsResponse(convs.map(convProto)));
       }
 
       case "StreamConversationList": {
         res.writeHead(200, streamHeaders);
         // StreamConversationListResponse{update=1: ConversationListUpdate{replace_head=1, conversations=2}}
+        const convs = listConvs()
+          .filter((c) => !c.is_archived)
+          .sort((a, b) => String(b.updated_at).localeCompare(String(a.updated_at)));
         const update = Buffer.concat([
           vi(1, 1),
-          ...listConvs().map((c) => ld(2, convProto(c))),
+          ...convs.map((c) => ld(2, convProto(c))),
         ]);
         res.write(frame(ld(1, update)));
         res.end(endFrame());

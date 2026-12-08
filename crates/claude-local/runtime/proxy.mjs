@@ -741,6 +741,7 @@ function ensureConv(uuid) {
 // claudeai-rpc 服务：StreamTimeline / PerformAction / 其余 ConversationService 方法
 const conversationService = gatewayOnly ? null : createConversationService({
   ensureConv,
+  getConv: (uuid) => CONV_STATE.get(uuid) ?? null,
   listConvs: () => [...CONV_STATE.values()],
   log,
   onChange: (flush) => flush ? stateStore.flush() : stateStore.changed(),
@@ -1339,8 +1340,8 @@ function convToRest(c, { messages = false } = {}) {
     project_uuid: project ? project.uuid : null,
     chat_project_id: project ? project.uuid : null,
     ...(project ? { project: { uuid: project.uuid, name: project.name } } : {}),
-    is_starred: REST_CONV_TEMPLATE.is_starred ?? false,
-    is_archived: REST_CONV_TEMPLATE.is_archived ?? false,
+    is_starred: typeof c.is_starred === "boolean" ? c.is_starred : Boolean(REST_CONV_TEMPLATE.is_starred ?? false),
+    is_archived: typeof c.is_archived === "boolean" ? c.is_archived : Boolean(REST_CONV_TEMPLATE.is_archived ?? false),
     files: Array.isArray(REST_CONV_TEMPLATE.files) ? REST_CONV_TEMPLATE.files : [],
     sync_sources: Array.isArray(REST_CONV_TEMPLATE.sync_sources) ? REST_CONV_TEMPLATE.sync_sources : [],
     uuid: c.uuid,
@@ -1355,6 +1356,78 @@ function convToRest(c, { messages = false } = {}) {
     last_settled_at: live ? null : c.updated_at,
     ...(messages ? { chat_messages: restMessages(c) } : {}),
   };
+}
+
+function filterConversations(rows, searchParams) {
+  let out = rows;
+  const archived = searchParams.get("archived");
+  if (archived === "true") out = out.filter((c) => Boolean(c.is_archived));
+  else if (archived === "false") out = out.filter((c) => !c.is_archived);
+  const starred = searchParams.get("starred");
+  if (starred === "true") out = out.filter((c) => Boolean(c.is_starred));
+  else if (starred === "false") out = out.filter((c) => !c.is_starred);
+  const query = (searchParams.get("searchQuery") || "").trim().toLowerCase();
+  if (query) {
+    out = out.filter((c) =>
+      String(c.name || "").toLowerCase().includes(query) ||
+      String(c.summary || "").toLowerCase().includes(query),
+    );
+  }
+  const rawOffset = searchParams.get("offset");
+  const rawLimit = searchParams.get("limit");
+  if (rawOffset !== null || rawLimit !== null) {
+    const parsedOffset = Number(rawOffset);
+    const offset = Number.isFinite(parsedOffset) && parsedOffset > 0 ? Math.floor(parsedOffset) : 0;
+    const parsedLimit = Number(rawLimit);
+    const limit = rawLimit !== null && Number.isFinite(parsedLimit) && parsedLimit >= 0
+      ? Math.floor(parsedLimit)
+      : out.length;
+    const page = out.slice(offset, offset + limit);
+    return { page, hasMore: offset + page.length < out.length };
+  }
+  return { page: out, hasMore: false };
+}
+
+function searchConversations(body) {
+  const query = typeof body?.query === "string" ? body.query.trim() : "";
+  if (!query) return { data: [], search_id: null, executed_mode: null };
+  const needle = query.toLowerCase();
+  const rawN = Number(body?.n);
+  const limit = Number.isFinite(rawN) && rawN > 0 ? Math.min(Math.floor(rawN), 200) : 20;
+  const projectUuid = typeof body?.project_uuid === "string" && body.project_uuid ? body.project_uuid : null;
+
+  const candidates = [...CONV_STATE.values()].sort((a, b) =>
+    String(b.updated_at).localeCompare(String(a.updated_at)),
+  );
+  const data = [];
+  for (const conv of candidates) {
+    if (conv.is_archived || (projectUuid && conv.project_uuid !== projectUuid)) continue;
+    const rest = convToRest(conv);
+    const title = rest.name || "";
+    const titleIdx = title.toLowerCase().indexOf(needle);
+    const titleMatches = titleIdx >= 0
+      ? [{ start: Math.min(titleIdx, title.length), end: Math.min(titleIdx + needle.length, title.length) }]
+      : [];
+    const texts = [
+      ...(conv.chat_messages || []).map((m) => m?.text),
+      ...(conv.turns || []).flatMap((t) => [t?.prompt, t?.text]),
+    ];
+    let matchedSnippet = null;
+    for (const text of texts) {
+      if (typeof text !== "string" || !text) continue;
+      const idx = text.toLowerCase().indexOf(needle);
+      if (idx < 0) continue;
+      const start = Math.max(0, idx - 60);
+      const slice = text.slice(start, start + 200);
+      const rel = Math.min(idx - start, slice.length);
+      matchedSnippet = { text: slice, matches: [{ start: rel, end: Math.min(rel + needle.length, slice.length) }] };
+      break;
+    }
+    if (titleMatches.length === 0 && !matchedSnippet) continue;
+    data.push({ conversation: rest, title_matches: titleMatches, matched_snippet: matchedSnippet });
+    if (data.length >= limit) break;
+  }
+  return { data, search_id: null, executed_mode: null };
 }
 
 function extractTitleInput(rawText) {
@@ -1475,7 +1548,11 @@ function mockApi(req, res, url) {
 
   const convGet = p.match(/\/chat_conversations\/([0-9a-f-]{36})$/);
   if (convGet && method === "GET") {
-    return json(res, convToRest(ensureConv(convGet[1]), { messages: true }));
+    const conv = CONV_STATE.get(convGet[1]);
+    if (!conv) {
+      return json(res, { type: "error", error: { type: "not_found_error", message: "Not found" } }, 404);
+    }
+    return json(res, convToRest(conv, { messages: true }));
   }
 
   // 会话列表：静态模板 + 运行期动态会话（RPC 建的）合并，按更新时间倒序
@@ -1489,7 +1566,8 @@ function mockApi(req, res, url) {
     const seen = new Set(dynamic.map((c) => c.uuid));
     const merged = [...dynamic, ...(base.data ?? []).filter((c) => !seen.has(c.uuid))];
     merged.sort((a, b) => String(b.updated_at).localeCompare(String(a.updated_at)));
-    return json(res, { ...base, data: merged });
+    const { page, hasMore } = filterConversations(merged, url.searchParams);
+    return json(res, { ...base, data: page, has_more: hasMore });
   }
 
   if (/^\/api\/organizations\/[^/]+\/memory\/settings$/.test(p)) {
@@ -2024,8 +2102,31 @@ function mockApi(req, res, url) {
       });
     });
   }
+  // /chats 挂载与 Shared 标签期望顶层数组，回 {} 会对对象调用 .map() 进 fatal boundary（1EQCYQB）。
+  if (method === "GET" && /^\/api\/organizations\/[^/]+\/shares$/.test(p)) {
+    return json(res, []);
+  }
+  // 单会话分享列表同样期望顶层数组，避免对 {} 调用数组方法报错。
+  if (method === "GET" && /^\/api\/organizations\/[^/]+\/chat_conversations\/[^/]+\/shares$/.test(p)) {
+    return json(res, []);
+  }
+  // 会话分享权限校验 "people" in res && Array.isArray(res.people)，回 {} 会抛 share_access: unexpected response。
+  if (method === "GET" && /^\/api\/organizations\/[^/]+\/chat_conversations\/[^/]+\/share_access$/.test(p)) {
+    return json(res, { people: [] });
+  }
+  // 分享快照详情在 2xx 时会直接遍历 chat_messages；本地无快照必须返回 404 错误体。
+  if (method === "GET" && /^\/api(?:\/organizations\/[^/]+)?\/chat_snapshots\/[^/]+$/.test(p)) {
+    return json(res, { type: "error", error: { type: "not_found_error", message: "Not found" } }, 404);
+  }
+  // /chats 检索要求顶层含 data 数组，每项含 conversation 及可选 title_matches / matched_snippet。
+  if (method === "POST" && /^\/api\/organizations\/[^/]+\/conversation\/search\/v2$/.test(p)) {
+    return readBody(req, (raw) => json(res, searchConversations(decodeJsonBody(req, raw))));
+  }
   if (/\/chat_conversations$/.test(p)) {
-    if (method === "GET") return json(res, [...CONV_STATE.values()].map(convToRest));
+    if (method === "GET") {
+      const { page } = filterConversations([...CONV_STATE.values()].map(convToRest), url.searchParams);
+      return json(res, page);
+    }
     if (method === "POST") {
       return readBody(req, (raw) => {
         const body = decodeJsonBody(req, raw);
@@ -2068,17 +2169,52 @@ function mockApi(req, res, url) {
       }, convTitleMatch[1]);
     });
   }
+  // 批量删除会话：必须放在 convMatch 之前，否则 "delete_many" 会被当成会话 UUID 落到 404。
+  if (method === "POST" && /^\/api\/organizations\/[^/]+\/chat_conversations\/delete_many$/.test(p)) {
+    return readBody(req, (raw) => {
+      const body = decodeJsonBody(req, raw);
+      const rawIds = Array.isArray(body?.conversation_uuids) ? body.conversation_uuids : null;
+      if (!rawIds) {
+        return json(res, { type: "error", error: { type: "invalid_request_error", message: "conversation_uuids must be an array" } }, 400);
+      }
+      const deleted = [];
+      const failed = [];
+      const seen = new Set();
+      for (const id of rawIds) {
+        if (typeof id !== "string" || !id || seen.has(id)) continue;
+        seen.add(id);
+        if (CONV_STATE.delete(id)) deleted.push(id);
+        else failed.push(id);
+      }
+      if (deleted.length > 0) stateStore.flush();
+      return json(res, { deleted, failed, failed_error_codes: {} });
+    });
+  }
   const convMatch = p.match(/\/chat_conversations\/([^/]+)$/);
   if (convMatch) {
     if (method === "PUT" || method === "PATCH") {
       return readBody(req, (raw) => {
+        const conv = CONV_STATE.get(convMatch[1]);
+        if (!conv) {
+          return json(res, { type: "error", error: { type: "not_found_error", message: "Not found" } }, 404);
+        }
         const body = decodeJsonBody(req, raw);
-        const conv = ensureConv(convMatch[1]);
-        if (typeof body.name === "string") {
+        let dirty = false;
+        if (typeof body?.name === "string") {
           conv.name = body.name.trim().slice(0, 200);
           conv.updated_at = now();
-          stateStore.flush();
+          dirty = true;
         }
+        // 归档与置顶/收藏会校验 2xx 响应里的布尔状态与本次变更一致。
+        if (typeof body?.is_archived === "boolean") {
+          conv.is_archived = body.is_archived;
+          dirty = true;
+        }
+        if (typeof body?.is_starred === "boolean") {
+          conv.is_starred = body.is_starred;
+          dirty = true;
+        }
+        if (dirty) stateStore.flush();
         return json(res, convToRest(conv));
       });
     }
@@ -2088,8 +2224,9 @@ function mockApi(req, res, url) {
       res.writeHead(204, { "content-length": 0 });
       return res.end();
     }
-    if (CONV_STATE.has(convMatch[1])) return json(res, convToRest(ensureConv(convMatch[1]), { messages: true }));
-    return json(res, { error: "not found" }, 404);
+    const conv = CONV_STATE.get(convMatch[1]);
+    if (conv) return json(res, convToRest(conv, { messages: true }));
+    return json(res, { type: "error", error: { type: "not_found_error", message: "Not found" } }, 404);
   }
   if (/\/completion$/.test(p)) {
     const chunks = [];
