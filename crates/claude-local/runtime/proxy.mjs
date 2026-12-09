@@ -1593,6 +1593,10 @@ function mockApi(req, res, url) {
       "2340532315": gbBool(true),
       // 连接器登录在应用内完成（见 connectors.mjs）：关着时桌面端不报这个能力，页面会改走经过真 claude.ai 的登录。
       "600735300": gbBool(true),
+      // Cowork 杂项配置；这里只放开原生文件预览（PDF 走 Chromium 内置插件，不依赖 VM）。
+      // 只要这个列表返回了，客户端就不再用内置兜底表（兜底表里它是强制开启的），
+      // 缺了它右侧文件面板会一直显示「Inline preview isn’t available」。其余字段走客户端默认值。
+      "1978029737": gbVal({ coworkNativeFilePreview: true }),
     };
     // 后台模式的 macOS 版本上限（Claude 内置默认 26.x，系统更新就提示「暂不支持」）。
     // 强制开启时把上限抬到 99，新系统也放行。
