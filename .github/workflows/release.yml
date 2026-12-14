@@ -164,7 +164,8 @@ jobs:
     name: macOS (universal)
     needs: prepare
     if: github.event_name == 'push' || inputs.platform == 'all' || inputs.platform == 'macos'
-    runs-on: macos-latest
+    # ARM 托管机容量不足时，改用 Intel 构建机，仍交叉编译、签名并公证通用包。
+    runs-on: macos-26-intel
     steps:
       - name: Checkout release tag
         uses: actions/checkout@v4
