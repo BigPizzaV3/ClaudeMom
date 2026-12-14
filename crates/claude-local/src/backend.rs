@@ -323,6 +323,10 @@ fn source_app() -> PathBuf {
 /// 官方应用自带的页面资源目录：macOS 在应用包内，Windows 在 exe 旁边的 `resources/`。
 #[cfg(not(target_os = "linux"))]
 fn desktop_resources(source: &Path) -> PathBuf {
+    #[cfg(test)]
+    if let Some(dir) = std::env::var_os("CLAUDE_LOCAL_TEST_DESKTOP_RESOURCES") {
+        return PathBuf::from(dir);
+    }
     if cfg!(windows) {
         source
             .parent()
@@ -3032,8 +3036,14 @@ server.listen(0,'127.0.0.1',()=>{
         // Host 是进程级单例，单独运行，避免影响并行测试。
         const CHILD: &str = "CLAUDE_LOCAL_RECOVERY_TEST_CHILD";
         if std::env::var_os(CHILD).is_none() {
+            // CI 机器没有安装 Claude Desktop。提供独立的最小网页资源，重启时仍使用同一份。
+            let resources = tempfile::tempdir()?;
+            let web = resources.path().join("ion-dist");
+            fs::create_dir(&web)?;
+            fs::write(web.join("index.html"), r#"<html data-build-id="recovery-test"><head></head><body></body></html>"#)?;
             let status = Command::new(std::env::current_exe()?)
                 .args(["--exact", "backend::tests::crashed_proxy_recovers_on_original_port_once"])
+                .env("CLAUDE_LOCAL_TEST_DESKTOP_RESOURCES", resources.path())
                 .env(CHILD, "1")
                 .status()?;
             assert!(status.success());
