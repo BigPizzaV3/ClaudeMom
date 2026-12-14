@@ -106,8 +106,9 @@ async function request(instance, pathname, { host, body, type = "application/jso
 }
 
 async function start(extra = {}, runtimeDir = path.join(root, "runtime")) {
-  const ready = path.join(root, "ready.json");
-  const instanceId = `managed-test-${Date.now()}`;
+  // 代理收到请求后还会延迟回写就绪文件，不能让常驻实例覆盖临时实例的启动记录。
+  const instanceId = `managed-test-${crypto.randomUUID()}`;
+  const ready = path.join(root, `${instanceId}.json`);
   const child = spawn(process.execPath, [path.join(runtimeDir, "proxy.mjs"), "--port", "0", "--mode", "mock", "--log", "0", "--ca", caDir], {
     env: {
       ...process.env,
@@ -146,14 +147,14 @@ async function start(extra = {}, runtimeDir = path.join(root, "runtime")) {
       if (receipt.instanceId === instanceId) {
         assert.equal(receipt.pid, child.pid);
         assert.ok(receipt.port > 0);
-        return { ...receipt, child, closed, output: () => output };
+        return { ...receipt, ready, child, closed, output: () => output };
       }
     } catch {}
     await delay(10);
   }
   child.kill("SIGTERM");
   await closed;
-  throw new Error("Managed fixture did not become ready");
+  throw new Error(`Managed fixture did not become ready: ${output}`);
 }
 
 async function stop(instance, signal = false) {
@@ -260,7 +261,7 @@ test("managed readiness reports an assigned port and health polling is not clien
   assert.equal(first.json.lastClientAt, null);
   assert.equal(second.json.lastClientAt, null);
   assert.equal(Object.hasOwn(first.json, "token"), false);
-  if (process.platform !== "win32") assert.equal(fs.statSync(path.join(root, "ready.json")).mode & 0o777, 0o600);
+  if (process.platform !== "win32") assert.equal(fs.statSync(service.ready).mode & 0o777, 0o600);
   await request(service, "/api/bootstrap", { host: "claude.ai" });
   const active = await request(service, "/__codex_claude_local/health");
   assert.equal(typeof active.json.lastClientAt, "string");
@@ -728,6 +729,24 @@ async function waitFor(check, message) {
   assert.fail(message);
 }
 
+test("invalid CONNECT ports fail only that request and leave the managed proxy reachable", async () => {
+  const instance = await start();
+  try {
+    for (const target of ["localhost:65536", "localhost:bad", "localhost:0"]) {
+      const connect = http.request({ host: "127.0.0.1", port: instance.port, method: "CONNECT", path: target });
+      connect.end();
+      const [response, socket] = await once(connect, "connect");
+      socket.destroy();
+      assert.equal(response.statusCode, 400);
+    }
+    const invalid = await request(instance, "/", { host: "claude.ai", extraHeaders: { host: "claude.ai:bad" } });
+    assert.equal(invalid.status, 400);
+    assert.equal((await request(instance, "/__codex_claude_local/health")).status, 200);
+  } finally {
+    await stop(instance);
+  }
+});
+
 test("pass-through tunnels close both sides and never leave upstream sockets behind", async () => {
   // Claude 的非 claude 域名都经这里直通；之前 Claude 一侧 RST 断开时上游连接一直留着，越积越多。
   const open = new Set();
@@ -793,7 +812,9 @@ test("pass-through tunnels use the configured upstream proxy and abort when Clau
     socket.write("hello");
     assert.equal((await once(socket, "data"))[0].toString(), "hello");
     socket.destroy();
-    assert.deepEqual(connects, ["example.test:443"]);
+    const ipv6 = await tunnel(instance, "[2001:db8::1]:8443");
+    ipv6.destroy();
+    assert.deepEqual(connects, ["example.test:443", "[2001:db8::1]:8443"]);
 
     // Claude 等不及先关掉：本代理要同时取消发往出站代理的那条，不在后台继续等。
     const pending = net.connect(instance.port, "127.0.0.1");
@@ -985,6 +1006,38 @@ test("gateway forwarding preserves the configured root, authentication and selec
   }
   const result = await request(service, "/v1/models");
   assert.deepEqual(result.json.data.map((entry) => entry.id), modelIds);
+});
+
+test("Desktop OAuth on the main site preserves redirect state and scope across hosts (#64)", async () => {
+  // Desktop 19 从主窗口所在域发起授权，可能在另一域换票。
+  for (const [host, tokenHost] of [["claude.ai", "api.anthropic.com"], ["claude.com", "claude.com"]]) {
+    const endpoint = "/v1/oauth/local/authorize";
+    const probe = await request(service, endpoint, { host });
+    assert.equal(probe.json.session_stale_for_elevated_grant, false);
+    const state = "a+b & c";
+    const scope = "user:profile user:inference";
+    const auth = await request(service, endpoint, {
+      host, body: { redirect_uri: "claude://oauth/callback?client=desktop", state, scope },
+    });
+    const redirect = new URL(auth.json.redirect_uri);
+    assert.equal(redirect.searchParams.get("client"), "desktop");
+    assert.ok(auth.json.code);
+    assert.equal(redirect.searchParams.get("code"), auth.json.code);
+    assert.equal(redirect.searchParams.get("state"), state);
+    assert.equal(auth.json.state, state);
+    const token = await request(service, "/v1/oauth/token", {
+      host: tokenHost, body: { grant_type: "authorization_code", code: auth.json.code },
+    });
+    assert.equal(token.json.scope, scope);
+    assert.ok(token.json.access_token && token.json.refresh_token);
+    const revoke = await request(service, "/v1/oauth/token/revoke", { host, body: { token: token.json.access_token } });
+    assert.deepEqual(revoke.json, {});
+  }
+  const refresh = await request(service, "/v1/oauth/token", {
+    host: "claude.ai", body: { grant_type: "refresh_token" },
+  });
+  assert.ok(refresh.json.scope.includes("user:sessions:claude_code"));
+  assert.ok(refresh.json.created_at > 0);
 });
 
 test("Code OAuth beta header is stripped for API keys and local sessionKey encodes the local account UUID (#45)", async () => {

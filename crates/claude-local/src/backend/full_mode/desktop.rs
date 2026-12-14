@@ -413,8 +413,8 @@ pub(in crate::backend) fn sync_model_compact_windows(root: &Path, config: &Claud
 }
 
 /// 把一个已拼好参数/环境变量的 Command 换成另一个可执行文件（MSIX 别名重试用）。
-#[cfg(windows)]
-pub(in crate::backend) fn clone_command_to(command: &Command, program: &Path) -> Command {
+#[cfg(any(windows, test))]
+fn clone_command_to(command: &Command, program: &Path) -> Command {
     let mut copy = hidden_command(program);
     copy.args(command.get_args());
     for (key, value) in command.get_envs() {
@@ -433,11 +433,49 @@ pub(in crate::backend) fn clone_command_to(command: &Command, program: &Path) ->
     copy
 }
 
+#[cfg(any(windows, test))]
+fn spawn_msix_alias(command: &Command, source: &Path, local: &Path) -> Option<std::process::Child> {
+    if !crate::desktop::is_claude_msix_path(source) {
+        return None;
+    }
+    for alias in crate::desktop::claude_msix_aliases(local) {
+        if alias == source {
+            continue;
+        }
+        if let Ok(child) = clone_command_to(command, &alias)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            return Some(child);
+        }
+    }
+    None
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn msix_retry_skips_broken_alias_and_preserves_launch_context() {
+    let local = tempfile::tempdir().unwrap();
+    let root = local.path().join("Microsoft/WindowsApps");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("claude-desktop.exe"), b"broken").unwrap();
+    std::os::unix::fs::symlink("/bin/sh", root.join("claude-desktop-msstore.exe")).unwrap();
+    let source = root.join("AnthropicPBC.Claude_test/app/Claude.exe");
+    let mut command = Command::new(&source);
+    command.current_dir(local.path()).env("TEST_PORT", "43123").args([
+        "-c", r#"test "$1" = "--proxy-server=http://127.0.0.1:$TEST_PORT" && test -d Microsoft"#,
+        "fixture", "--proxy-server=http://127.0.0.1:43123",
+    ]);
+    assert!(spawn_msix_alias(&command, Path::new("Claude.exe"), local.path()).is_none());
+    let mut child = spawn_msix_alias(&command, &source, local.path()).unwrap();
+    assert!(child.wait().unwrap().success());
+}
+
 /// spawn 一个 detached 的 Claude 进程并交给等待线程。
 ///
-/// Windows 的 MSIX 包内路径直接 spawn 可能因重解析点权限失败：若 source 是 MSIX
-/// 路径且 `%LOCALAPPDATA%\Microsoft\WindowsApps\claude-desktop.exe` 别名存在，
-/// 用别名原样重试一次（不用包激活，环境变量才能传进去）。
+/// Windows 的 MSIX 包内路径可能被拒绝访问，按已注册的执行别名重试，保留参数和环境变量。
 pub(in crate::backend) fn spawn_detached(command: &mut Command, source: &Path, failure: &'static str) -> Result<()> {
     #[cfg(target_os = "macos")]
     if source.extension().is_some_and(|extension| extension == "app") && source.is_dir() {
@@ -459,40 +497,19 @@ pub(in crate::backend) fn spawn_detached(command: &mut Command, source: &Path, f
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    match command.spawn() {
-        Ok(mut child) => {
-            std::thread::spawn(move || {
-                let _ = child.wait();
-            });
-            Ok(())
-        }
-        Err(error) => {
-            #[cfg(windows)]
-            {
-                let local = std::env::var_os("LOCALAPPDATA")
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| home_dir().join("AppData").join("Local"));
-                let alias = local.join(r"Microsoft\WindowsApps\claude-desktop.exe");
-                if crate::desktop::is_claude_msix_path(source)
-                    && alias != executable(source)
-                    && alias.is_file()
-                {
-                    let mut retry = clone_command_to(command, &alias);
-                    retry
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null());
-                    if let Ok(mut child) = retry.spawn() {
-                        std::thread::spawn(move || {
-                            let _ = child.wait();
-                        });
-                        return Ok(());
-                    }
-                }
-            }
-            Err(error).context(failure)
-        }
-    }
+    let spawned = command.spawn();
+    #[cfg(windows)]
+    let spawned = spawned.or_else(|error| {
+        let local = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home_dir().join("AppData").join("Local"));
+        spawn_msix_alias(command, source, &local).ok_or(error)
+    });
+    let mut child = spawned.context(failure)?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
 }
 
 pub(in crate::backend) fn launch_original(

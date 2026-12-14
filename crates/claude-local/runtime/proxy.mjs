@@ -1820,17 +1820,6 @@ function mockApi(req, res, url) {
     pagination: { has_more: false, next_cursor: null, cursor: null },
   };
   if (/\/library(\/|$)/.test(p)) return json(res, pageShape);
-  // Code 模式 OAuth：刷新 token（被通用 /v1/ 兜底吃掉会导致 stale_relogin 常驻）
-  if (p === "/v1/oauth/token" && req.method === "POST") {
-    return json(res, {
-      access_token: "claude-local-access-" + crypto.randomBytes(16).toString("hex"),
-      refresh_token: "claude-local-refresh-" + crypto.randomBytes(16).toString("hex"),
-      token_type: "bearer",
-      expires_in: 86400,
-      scope: "user:profile user:inference user:sessions:claude_code",
-      created_at: Math.floor(Date.now() / 1000),
-    });
-  }
   // Code 会话列表（/v1/code/sessions）：支持按 chat_project_id 过滤。
   if (/^\/v1\/code\/sessions$/.test(p) && method === "GET" && url.searchParams.get("chat_project_id")) {
     const projectId = url.searchParams.get("chat_project_id");
@@ -3212,14 +3201,79 @@ function serveArtifactsMcp(req, res, url, hostName) {
   return artifactService.handleMcp(req, res);
 }
 
+// Desktop 19 的 oauth-v2 在主窗口域发起授权，换票仍可能走 api.anthropic.com。
+// 两端共享授权码和 scope，不能让主站的 /v1/* 兜底把授权响应变成 {}。
+function handleDesktopOauth(req, res, url, isMainClaudeHost) {
+  const pathname = url.pathname.replace(/\/+$/, "");
+  if (req.method === "GET" && /^\/v1\/oauth\/[^/]+\/authorize$/.test(pathname)) {
+    json(res, { session_stale_for_elevated_grant: false });
+    return true;
+  }
+  if (req.method !== "POST") return false;
+  if (/^\/(v1\/)?oauth\/([^/]+\/)?authorize$/.test(pathname)) {
+    readBody(req, (raw) => {
+      const body = decodeJsonBody(req, raw) ?? {};
+      const code = "local-auth-code-" + crypto.randomUUID().slice(0, 8);
+      if (typeof body.scope === "string" && body.scope.trim()) {
+        if (OAUTH_CODE_SCOPES.size >= 64) OAUTH_CODE_SCOPES.delete(OAUTH_CODE_SCOPES.keys().next().value);
+        OAUTH_CODE_SCOPES.set(code, body.scope.trim());
+      }
+      const redirect = typeof body.redirect_uri === "string" && URL.canParse(body.redirect_uri)
+        ? new URL(body.redirect_uri) : new URL("claude://oauth/callback");
+      redirect.searchParams.set("code", code);
+      if (typeof body.state === "string") redirect.searchParams.set("state", body.state);
+      json(res, { redirect_uri: redirect.href, code, state: body.state });
+    });
+    return true;
+  }
+  if (pathname === "/v1/oauth/token/revoke") {
+    readBody(req, () => json(res, {}));
+    return true;
+  }
+  if (pathname !== "/v1/oauth/token") return false;
+  readBody(req, (raw) => {
+    const body = decodeJsonBody(req, raw) ?? {};
+    const requested = typeof body.scope === "string" ? body.scope.trim() : "";
+    const scope = requested || OAUTH_CODE_SCOPES.get(body.code);
+    OAUTH_CODE_SCOPES.delete(body.code);
+    // 保持主站刷新令牌的原有字段和默认权限。
+    if (isMainClaudeHost) {
+      return json(res, {
+        access_token: "claude-local-access-" + crypto.randomBytes(16).toString("hex"),
+        refresh_token: "claude-local-refresh-" + crypto.randomBytes(16).toString("hex"),
+        token_type: "bearer",
+        expires_in: 86400,
+        scope: scope || "user:profile user:inference user:sessions:claude_code",
+        created_at: Math.floor(Date.now() / 1000),
+      });
+    }
+    json(res, {
+      access_token: "local-access-" + crypto.randomUUID(),
+      refresh_token: "local-refresh-" + crypto.randomUUID(),
+      token_type: "Bearer",
+      expires_in: 28800,
+      ...(scope ? { scope } : {}),
+    });
+  });
+  return true;
+}
+
 function handle(req, res, hostHeader) {
   const host = hostHeader || "claude.ai";
-  const url = new URL(req.url, `https://${host}`);
+  let url;
+  try {
+    url = new URL(req.url, `https://${host}`);
+  } catch {
+    return json(res, { error: "Invalid request URL" }, 400);
+  }
   noteClient();
   log(`${req.method} ${url.pathname}`);
 
   const hostName = url.hostname.toLowerCase();
   const isMainClaudeHost = /^(claude\.ai|www\.claude\.ai|claude\.com|www\.claude\.com)$/.test(hostName);
+
+  if (MODE !== "passthrough" && (isMainClaudeHost || /(^|\.)anthropic\.com$/.test(hostName)) &&
+      /^\/(v1\/)?oauth\//.test(url.pathname) && handleDesktopOauth(req, res, url, isMainClaudeHost)) return;
 
   // Artifacts：MCP 端点（主站与 api.anthropic.com 均可用），经鉴权闸。
   if (req.method === "POST" && url.pathname === "/api/artifacts/mcp") {
@@ -3465,57 +3519,7 @@ function handle(req, res, hostHeader) {
   // 和其他 MITM 域一样直通真 host —— 否则 downloads.claude.ai 会被改写成 claude.ai 而 404。
   if (!/^(claude\.ai|www\.claude\.ai|claude\.com|www\.claude\.com)$/i.test(host)) {
     if (serveCachedStaticAsset(req, res, url)) return;
-    // api.anthropic.com 的 OAuth 换票链本地化：authorize 回 redirect_uri(带 code)，token 回凭据。
-    // 真服务器会拒掉我们种的假 sessionKey，导致 oauth-v2 fresh exchange 失败、
-    // 客户端判 session_stale_relogin → "Couldn't verify your sign-in"。
     if (MODE !== "passthrough" && /(^|\.)anthropic\.com$/i.test(host)) {
-      // GET 探测：会话是否对 elevate grant 过期 → false 即新鲜
-      if (req.method === "GET" && /^\/v1\/oauth\/[^/]+\/authorize$/.test(url.pathname)) {
-        return json(res, { session_stale_for_elevated_grant: false });
-      }
-      if (req.method === "POST" && /^\/(v1\/)?oauth\/([^/]+\/)?authorize$/.test(url.pathname)) {
-        return readBody(req, (raw) => {
-          const authCode = "local-auth-code-" + crypto.randomUUID().slice(0, 8);
-          try {
-            const j = JSON.parse(raw.toString("utf8"));
-            if (typeof j.scope === "string" && j.scope.trim()) {
-              if (OAUTH_CODE_SCOPES.size >= 64) {
-                OAUTH_CODE_SCOPES.delete(OAUTH_CODE_SCOPES.keys().next().value);
-              }
-              OAUTH_CODE_SCOPES.set(authCode, j.scope.trim());
-            }
-            const rt = String(j.redirect_uri || "claude://oauth/callback");
-            const sep = rt.includes("?") ? "&" : "?";
-            const loc = `${rt}${sep}code=${authCode}${j.state ? `&state=${encodeURIComponent(j.state)}` : ""}`;
-            return json(res, { redirect_uri: loc, code: authCode, state: j.state });
-          } catch {
-            return json(res, { redirect_uri: `claude://oauth/callback?code=${authCode}`, code: authCode });
-          }
-        });
-      }
-      if (req.method === "POST" && url.pathname === "/v1/oauth/token/revoke") {
-        return readBody(req, () => json(res, {}));
-      }
-      if (req.method === "POST" && url.pathname === "/v1/oauth/token") {
-        return readBody(req, (raw) => {
-          let scope;
-          try {
-            const body = JSON.parse(raw.toString("utf8"));
-            scope = typeof body.scope === "string" && body.scope.trim() ? body.scope.trim() : undefined;
-            if (!scope && typeof body.code === "string" && OAUTH_CODE_SCOPES.has(body.code)) {
-              scope = OAUTH_CODE_SCOPES.get(body.code);
-              OAUTH_CODE_SCOPES.delete(body.code);
-            }
-          } catch {}
-          return json(res, {
-            access_token: "local-access-" + crypto.randomUUID(),
-            refresh_token: "local-refresh-" + crypto.randomUUID(),
-            token_type: "Bearer",
-            expires_in: 28800,
-            ...(scope ? { scope } : {}),
-          });
-        });
-      }
       // oauth profile / account：authorize 后的身份与订阅档位确认
       if (req.method === "GET" && url.pathname === "/api/oauth/profile") {
         return json(res, {
@@ -4115,7 +4119,7 @@ function passThrough(clientSocket, host, port, head) {
   };
 
   if (UPSTREAM_PROXY && !isLoopbackHost(host)) {
-    const authority = `${host}:${port}`;
+    const authority = net.isIPv6(host) ? `[${host}]:${port}` : `${host}:${port}`;
     pending = http.request({
       host: UPSTREAM_PROXY.hostname,
       port: Number(UPSTREAM_PROXY.port || 80),
@@ -4139,7 +4143,14 @@ function passThrough(clientSocket, host, port, head) {
 if (!gatewayOnly) outer.on("connect", (req, clientSocket, head) => {
   noteClient();
   clientSocket.on("error", () => {});
-  const [host, port = "443"] = req.url.split(":");
+  // CONNECT 的 IPv6 地址带方括号。端口越界会让 net.connect 同步抛错，
+  // 此时 socket 上的 error 监听还没装上，整个本地代理都会退出。
+  const target = /^(?:\[([^\]]+)\]|([^\s:\[\]@/?#]+))(?::(\d+))?$/.exec(req.url);
+  const port = Number(target?.[3] ?? 443);
+  if (!target || (target[1] && !net.isIPv6(target[1])) || port < 1 || port > 65535) {
+    return clientSocket.end("HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+  }
+  const host = target[1] || target[2];
   // 非 claude 域名：TCP 直通，不终止 TLS（保证 CDN / 其他服务不受影响）
   if (!MITM_HOSTS.test(host)) {
     log(`PASS-THROUGH CONNECT ${host}:${port}`);

@@ -258,6 +258,8 @@ struct BackendRuntime {
     config_hash: String,
     #[cfg(not(target_os = "linux"))]
     gateway_token: String,
+    #[cfg(not(target_os = "linux"))]
+    restart_not_before: Instant,
     gateway_only: bool,
     platform: PlatformRuntime,
 }
@@ -1046,24 +1048,33 @@ fn resume_attached_proxy_locked(op: &OperationGuard) -> Result<Option<u16>> {
     ) else {
         return Ok(None);
     };
+    resume_backend_on_port(op, &root, &config, port).map(Some)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn resume_backend_on_port(
+    op: &OperationGuard,
+    root: &Path,
+    config: &ClaudeLocalSettings,
+    port: u16,
+) -> Result<u16> {
     let node = node_runtime().context("未找到支持 fetch 和 WebSocket 的 Node.js")?;
     // 程序升级后恢复的代理也要用新版脚本，不能沿用状态目录里的旧副本。
-    install_assets(&root)?;
-    let upstream = host().prepare_upstream(&config)?;
-    sync_model_compact_windows(&root, &config, &upstream);
+    install_assets(root)?;
+    let upstream = host().prepare_upstream(config)?;
+    sync_model_compact_windows(root, config, &upstream);
     start_backend(
         op,
-        &root,
+        root,
         &node,
-        &config,
+        config,
         &upstream,
         BackendLaunch {
             port: Some(port),
-            start_hash: config_hash(&config),
+            start_hash: config_hash(config),
             platform: (),
         },
     )
-    .map(Some)
 }
 
 fn parse_ready(value: &Value, instance: &str, pid: u32, gateway_only: bool) -> Option<u16> {
@@ -1121,7 +1132,6 @@ pub fn remote_info() -> Result<Value> {
             return Ok(json!({ "enabled": false, "running": false }));
         };
         if runtime.child.try_wait().ok().flatten().is_some() {
-            slot.take();
             return Ok(json!({ "enabled": false, "running": false }));
         }
         (runtime.port, runtime.gateway_token.clone())
@@ -1158,6 +1168,8 @@ fn runtime_status() -> Option<(u16, String, String, Value)> {
         .unwrap_or_else(|error| error.into_inner());
     let runtime = slot.as_mut()?;
     if runtime.child.try_wait().ok().flatten().is_some() {
+        // macOS / Windows 由后台轮询领取退出记录，避免状态刷新抢先丢掉原端口。
+        #[cfg(target_os = "linux")]
         slot.take();
         return None;
     }
@@ -1679,6 +1691,12 @@ fn start_backend(
                 config_hash: launch.start_hash,
                 #[cfg(not(target_os = "linux"))]
                 gateway_token: upstream.token.clone(),
+                #[cfg(not(target_os = "linux"))]
+                restart_not_before: Instant::now() + if launch.port.is_some() {
+                    Duration::from_secs(60)
+                } else {
+                    Duration::ZERO
+                },
                 gateway_only,
                 platform,
             });
@@ -2046,6 +2064,37 @@ pub enum TakeoverOutcome {
     TakenOver { pids: Vec<u32>, message: String },
 }
 
+/// 只恢复本宿主意外退出的代理。主动停止会先取走整个 runtime，不会走到这里。
+/// Desktop 的代理端口在启动时已经固定，换端口或仅刷新页面都无法恢复连接。
+#[cfg(not(target_os = "linux"))]
+fn recover_exited_proxy(list_processes: impl FnOnce() -> Result<String>) -> Result<()> {
+    let mut slot = runtime_slot().lock().unwrap_or_else(|error| error.into_inner());
+    let Some(runtime) = slot.as_mut() else { return Ok(()) };
+    let Some(exit) = runtime.child.try_wait()? else { return Ok(()) };
+    // 启停中留给下次轮询；持有 slot 时不能阻塞等待操作锁。
+    let Ok(op) = OPERATION.try_lock() else { return Ok(()) };
+    let runtime = slot.take().unwrap();
+    drop(slot);
+    let port = runtime.port;
+    crate::host::diagnostic("claude_local.proxy_exited", json!({"port": port, "exit": exit.code()}));
+    // 恢复后一分钟内再次退出就停止重试，避免循环启动。
+    if Instant::now() < runtime.restart_not_before { return Ok(()) }
+    let config = host().load_config()?;
+    if !config.enabled || config.three_p_mode || config_hash(&config) != runtime.config_hash {
+        return Ok(());
+    }
+    let root = root_dir();
+    let receipt: Value = serde_json::from_slice(&fs::read(root.join("ready.json"))?)?;
+    if parse_ready(&receipt, &runtime.instance_id, runtime.child.id(), runtime.gateway_only) != Some(port)
+        || !processes_use_proxy(&list_processes()?, port)
+    {
+        return Ok(());
+    }
+    resume_backend_on_port(&op, &root, &config, port)?;
+    crate::host::diagnostic("claude_local.proxy_recovered", json!({"port": port}));
+    Ok(())
+}
+
 /// 后台轮询入口：发现用户直接启动的未接管官方 Claude Desktop 时，校验前置条件就绪后优雅关闭并重拉接管。
 /// `ignored_pids` 用于冷却期内跳过刚处理失败或前置未就绪的同一批 PID，避免死循环。
 #[cfg(target_os = "linux")]
@@ -2059,6 +2108,10 @@ pub fn try_takeover_unmanaged_desktop(_ignored_pids: &[u32]) -> Result<TakeoverO
 pub fn try_takeover_unmanaged_desktop(ignored_pids: &[u32]) -> Result<TakeoverOutcome> {
     if !platform_supported() {
         return Ok(TakeoverOutcome::Idle);
+    }
+    // 已接管的 Desktop 需要保持连接，与是否自动接管新进程无关。
+    if let Err(error) = recover_exited_proxy(claude_processes) {
+        crate::host::diagnostic("claude_local.proxy_recovery_failed", json!({"error": format!("{error:#}")}));
     }
     let config = host().load_config()?;
     if !config.auto_takeover || !config.enabled {
@@ -2971,6 +3024,75 @@ server.listen(0,'127.0.0.1',()=>{
         for version in versions {
             assert!(mock.join(&version.build).join("shell.html").is_file());
         }
+    }
+
+    #[cfg(any(target_os = "macos", windows))]
+    #[test]
+    fn crashed_proxy_recovers_on_original_port_once() -> Result<()> {
+        // Host 是进程级单例，单独运行，避免影响并行测试。
+        const CHILD: &str = "CLAUDE_LOCAL_RECOVERY_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = Command::new(std::env::current_exe()?)
+                .args(["--exact", "backend::tests::crashed_proxy_recovers_on_original_port_once"])
+                .env(CHILD, "1")
+                .status()?;
+            assert!(status.success());
+            return Ok(());
+        }
+        let Some(node) = node_runtime() else { return Ok(()) };
+        struct TestHost(PathBuf);
+        impl crate::Host for TestHost {
+            fn state_dir(&self) -> PathBuf { self.0.clone() }
+            fn ca_name(&self) -> &str { "Recovery test" }
+            fn load_config(&self) -> Result<ClaudeLocalSettings> {
+                Ok(ClaudeLocalSettings {
+                    enabled: true, three_p_mode: false, voice_input: false, remote_control: false,
+                    ..Default::default()
+                })
+            }
+            fn save_config(&self, _: &ClaudeLocalSettings) -> Result<()> { unreachable!() }
+            fn preview_upstream(&self, _: &ClaudeLocalSettings) -> Result<Upstream> {
+                Ok(Upstream {
+                    root: "http://127.0.0.1:1".into(), token: "test-local-gateway-token".into(),
+                    default_model: "test".into(), models: vec!["test".into()], ..Default::default()
+                })
+            }
+            fn prepare_upstream(&self, config: &ClaudeLocalSettings) -> Result<Upstream> {
+                self.preview_upstream(config)
+            }
+            fn dictation_ready(&self, _: &ClaudeLocalSettings) -> bool { false }
+            fn prepare_dictation_service(&self) -> Result<()> { unreachable!() }
+        }
+        let temp = tempfile::tempdir()?;
+        assert!(crate::install_host(std::sync::Arc::new(TestHost(temp.path().into()))));
+        let root = root_dir();
+        let config = host().load_config()?;
+        install_assets(&root)?;
+        prepare_ca(&root)?;
+        let port = start_backend(
+            &lock_operation(), &root, &node, &config, &host().prepare_upstream(&config)?,
+            BackendLaunch { port: None, start_hash: config_hash(&config), platform: () },
+        )?;
+        let first = runtime_status().unwrap().1;
+        let attached = || Ok(format!("42 Claude {}", proxy_flag(port)));
+        for attempt in 0..2 {
+            {
+                let mut slot = runtime_slot().lock().unwrap();
+                let runtime = slot.as_mut().unwrap();
+                runtime.child.kill()?;
+                runtime.child.wait()?;
+            }
+            assert!(runtime_status().is_none());
+            assert_eq!(remote_info()?["running"], false);
+            recover_exited_proxy(attached)?;
+            if attempt == 0 {
+                let (restarted, instance, _, _) = runtime_status().unwrap();
+                assert_eq!(restarted, port);
+                assert_ne!(instance, first);
+            }
+        }
+        assert!(runtime_slot().lock().unwrap().is_none(), "连续崩溃不应循环重启");
+        Ok(())
     }
 
     #[test]
