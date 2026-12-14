@@ -1,5 +1,18 @@
 # 更新日志
 
+## 0.1.18 - 2026-12-14
+
+- Windows 商店版在直接启动被拒绝访问时，会继续尝试 `claude-desktop-msstore.exe`，保留启动参数和环境变量。（#62）
+- 修复无效端口导致本地代理退出的问题，支持 IPv6 隧道地址。完整功能模式下，如果代理意外退出且 Claude 仍在使用原端口，ClaudeMom 会尝试在该端口恢复服务，连续崩溃时停止重试。（#63）
+- 修复 Claude Desktop 19 从主站发起授权时提示「无法验证您的登录」的问题，支持在主站和 API 域之间完成本地换票。（#64）
+- 文件面板现在支持直接预览 PDF。
+
+**从 v0.1.16 升级的其他变化**
+
+- 支持在本地创建、浏览和管理 Claude Design 设计系统。
+- Linux 新增 3p 网关模式，支持官方 `.deb` 版 Claude Desktop。本次发布提供 Windows 和 macOS 安装包。
+- 修复 OpenAI Responses 上游在首轮对话报 `Unsupported message role` 的问题，以及超大技能目录导致代理退出的问题。
+
 ## 0.1.17 - 2026-12-08
 
 - 支持 Claude Design / Design Systems 本地闭环：解锁相关实验特性开关与 `/artifacts/design` 入口，支持创建、浏览、设置组织/个人默认及置顶 Design System，并补齐 `/v1/design/*` 与 `code_artifacts` 接口，修复开启 Claude Design 后无法正常使用的问题。（#57）
