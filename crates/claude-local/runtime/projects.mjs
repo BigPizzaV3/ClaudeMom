@@ -203,7 +203,7 @@ function extractText(filename, data) {
 }
 
 /** 上传文件的种类（按文件头认）：图片或 PDF，别的返回 null。 */
-function uploadKind(data) {
+export function uploadKind(data) {
   const head = data.subarray(0, 12);
   if (head.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) return { kind: "image", mime: "image/png" };
   if (head[0] === 0xff && head[1] === 0xd8 && head[2] === 0xff) return { kind: "image", mime: "image/jpeg" };
@@ -214,7 +214,7 @@ function uploadKind(data) {
 }
 
 /** 图片的宽高（PNG / JPEG / GIF / WebP），读不出返回 null。 */
-function imageSize(data) {
+export function imageSize(data) {
   try {
     if (data.readUInt32BE(0) === 0x89504e47) return { width: data.readUInt32BE(16), height: data.readUInt32BE(20) };
     if (data.toString("latin1", 0, 3) === "GIF") return { width: data.readUInt16LE(6), height: data.readUInt16LE(8) };
@@ -243,7 +243,34 @@ function imageSize(data) {
   return null;
 }
 
-const pdfPages = (data) => Math.max(1, data.toString("latin1").match(/\/Type\s*\/Page(?![s\w])/g)?.length ?? 0);
+export const pdfPages = (data) => Math.max(1, data.toString("latin1").match(/\/Type\s*\/Page(?![s\w])/g)?.length ?? 0);
+
+export function fileRecord(org, file) {
+  const base = `/api/${org}/files/${file.file_uuid}`;
+  const record = {
+    file_uuid: file.file_uuid,
+    uuid: file.file_uuid,
+    file_name: file.file_name,
+    file_kind: file.file_kind,
+    created_at: file.created_at,
+    size_bytes: file.size,
+    success: true,
+  };
+  if (file.file_kind === "image") {
+    const asset = (variant) => ({
+      url: `${base}/${variant}`, file_variant: variant, primary_color: "ffffff",
+      image_width: file.width ?? 0, image_height: file.height ?? 0,
+    });
+    return {
+      ...record, thumbnail_url: `${base}/thumbnail`, preview_url: `${base}/preview`,
+      thumbnail_asset: asset("thumbnail"), preview_asset: asset("preview"),
+    };
+  }
+  return {
+    ...record,
+    document_asset: { url: `${base}/document`, file_variant: "document", page_count: file.page_count ?? 1 },
+  };
+}
 
 // ── 拼进提示词 ───────────────────────────────────────────────
 
@@ -311,33 +338,6 @@ export function createProjectApi({ projects, blobs, account, changed, conversati
       estimated_token_count: Math.ceil(doc.content_length / 4),
       created_at: doc.created_at,
       ...(content ? { content: blobs.get(doc.uuid)?.toString("utf8") ?? "" } : {}),
-    };
-  }
-
-  function fileRecord(org, file) {
-    const base = `/api/${org}/files/${file.file_uuid}`;
-    const record = {
-      file_uuid: file.file_uuid,
-      uuid: file.file_uuid,
-      file_name: file.file_name,
-      file_kind: file.file_kind,
-      created_at: file.created_at,
-      size_bytes: file.size,
-      success: true,
-    };
-    if (file.file_kind === "image") {
-      const asset = (variant) => ({
-        url: `${base}/${variant}`, file_variant: variant, primary_color: "ffffff",
-        image_width: file.width ?? 0, image_height: file.height ?? 0,
-      });
-      return {
-        ...record, thumbnail_url: `${base}/thumbnail`, preview_url: `${base}/preview`,
-        thumbnail_asset: asset("thumbnail"), preview_asset: asset("preview"),
-      };
-    }
-    return {
-      ...record,
-      document_asset: { url: `${base}/document`, file_variant: "document", page_count: file.page_count ?? 1 },
     };
   }
 

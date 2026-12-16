@@ -598,6 +598,11 @@ export function modelSelectors(config, selected = config.model) {
     capabilities: { compass: false, gsuite_tools: false, mm_images: false, mm_pdf: false, web_search: false },
     thinking: { type: "effort", effort_options: [{ id: "medium", name: "Medium" }] },
   }));
+  // Desktop 在选择文件之前检查 mm_images。与录制模板的 Chat / Cowork 保持一致，
+  // 只开放这两个入口，具体模型是否接受多模态由上游在发送时判断。
+  const attachmentModels = models.map((entry) => ({
+    ...entry, capabilities: { ...entry.capabilities, mm_images: true, mm_pdf: true },
+  }));
   const surfaces = ["chat", "code", "cc", "ccr", "ccd", "cowork", "design", "office_agent", "claude_science"];
   return {
     model_selector_state: surfaces.map((id) => ({
@@ -605,7 +610,7 @@ export function modelSelectors(config, selected = config.model) {
       selection_source: "global_default",
     })),
     model_selector_config: surfaces.map((id) => ({
-      id, models, description: "",
+      id, models: id === "chat" || id === "cowork" ? attachmentModels : models, description: "",
       settings_vocabulary: { create_mode: { default: 1 }, effort_level: { medium: 2 }, thinking_mode: { off: 3 } },
     })),
   };

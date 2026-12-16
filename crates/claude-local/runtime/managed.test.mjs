@@ -861,7 +861,10 @@ test("clean managed runtime uses synthetic bootstrap and configured catalogs wit
     assert.equal(result.json.user.memberships[0].organization.uuid, result.json.activeOrganization.uuid);
     assert.ok(result.headers["set-cookie"].some((cookie) => cookie.startsWith(`lastActiveOrg=${result.json.activeOrganization.uuid};`)));
     assert.deepEqual(result.json.model_selector_config.find((entry) => entry.id === "chat").models.map((model) => model.id), modelIds);
-    assert.ok(result.json.model_selector_config[0].models.every((model) => model.capabilities.mm_images === false));
+    for (const surface of ["chat", "cowork", "code"]) {
+      const { models } = result.json.model_selector_config.find((entry) => entry.id === surface);
+      assert.ok(models.every(({ capabilities }) => capabilities.mm_images === (surface !== "code") && capabilities.mm_pdf === (surface !== "code")));
+    }
   }
   const profile = await request(service, "/api/account_profile", { host: "claude.ai" });
   assert.equal(profile.json.privateFixture, undefined);

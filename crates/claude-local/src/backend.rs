@@ -148,6 +148,10 @@ const FULL_MODE_ONLY_ASSETS: &[(&str, &[u8])] = &[
         include_bytes!("../runtime/projects.mjs"),
     ),
     (
+        "attachments.mjs",
+        include_bytes!("../runtime/attachments.mjs"),
+    ),
+    (
         "skills.mjs",
         include_bytes!("../runtime/skills.mjs"),
     ),
