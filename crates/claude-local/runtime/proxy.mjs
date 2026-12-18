@@ -30,6 +30,7 @@ import { responsesRequest } from "./gateway.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const runtime = runtimeConfig();
+if (runtime.managed) console.log(`[${new Date().toISOString()}] claude-local: Node ${process.version} ${process.platform}/${process.arch}, loading modules`);
 // Linux 3p 只开放健康检查、模型列表、推理和计数，并用独立客户端令牌鉴权。
 // 网关不加载页面、扩展或会话存储，也不需要本地 CA 或 CONNECT 代理。
 const { gatewayOnly } = runtime;
@@ -103,6 +104,7 @@ const {
   createBlobStore, createProjectApi, withProjectContext, withProjectMessages,
   createSkillService, createAttachmentApi,
 } = gatewayOnly ? {} : await loadPageModules();
+if (runtime.managed) console.log(`[${new Date().toISOString()}] claude-local: initializing ${gatewayOnly ? "gateway" : "desktop resources"}`);
 const officialAssets = !gatewayOnly && runtime.managed
   ? createOfficialAssets(process.env.CLAUDE_LOCAL_DESKTOP_RESOURCES)
   : null;
@@ -427,9 +429,10 @@ if (!runtime.computerUse) {
   ORG.capabilities = ORG.capabilities.filter((name) => name !== "computer_use");
 }
 
-// 读取录制到的真实 bootstrap 作为模板（capture.mjs 产出）
+// 内嵌模板自带 bootstrap 和词表。它的 .cache 是持续增长的网页资源缓存，
+// 启动时不要逐个读元数据。只有手动录制的数据才需要从缓存还原接口和翻译。
+const useRecordedCache = !gatewayOnly && (!runtime.managed || Boolean(runtime.recordedDir));
 function loadRecordedBootstrap() {
-  if (dataManaged) return null;
   try {
     for (const f of fs.readdirSync(READ_CACHE)) {
       if (!f.endsWith(".json")) continue;
@@ -443,7 +446,7 @@ function loadRecordedBootstrap() {
   return null;
 }
 
-const RECORDED_BOOTSTRAP = gatewayOnly ? null : loadRecordedBootstrap();
+const RECORDED_BOOTSTRAP = useRecordedCache ? loadRecordedBootstrap() : null;
 
 // Cowork 的系统提示词由官方桌面端通过 system_prompts.cowork_system_prompt 下发。
 // 本地 mock 缺这一项时，渲染端拿到的提示词是空的，会直接报「Cowork 目前不可用」。
@@ -479,7 +482,7 @@ function coworkSystemPrompts() {
 // i18n 字典：.cache 里录制过的真实翻译文件（url 形如 claude.ai/i18n/s/zh-Hans.json?v=...）
 const i18nMap = (() => {
   const m = new Map(); // pathname -> abs body file
-  if (gatewayOnly || dataManaged) return m;
+  if (!useRecordedCache) return m;
   try {
     for (const f of fs.readdirSync(READ_CACHE)) {
       if (!f.endsWith(".json")) continue;
@@ -611,28 +614,38 @@ function health() {
 }
 
 let readyWriteTimer;
-function writeReady() {
+let readyPublished = false;
+function scheduleReadyWrite(delay, attempt) {
+  readyWriteTimer = setTimeout(() => {
+    readyWriteTimer = undefined;
+    writeReady(attempt);
+  }, delay);
+  readyWriteTimer.unref();
+}
+
+function writeReady(attempt = 0) {
   if (!READY_FILE) return;
   const temporary = `${READY_FILE}.${process.pid}.tmp`;
   try {
     fs.mkdirSync(path.dirname(READY_FILE), { recursive: true, mode: 0o700 });
     fs.writeFileSync(temporary, `${JSON.stringify(health())}\n`, { mode: 0o600 });
+    fs.chmodSync(temporary, 0o600);
     fs.renameSync(temporary, READY_FILE);
-    fs.chmodSync(READY_FILE, 0o600);
-  } catch {
-    console.error("Claude local readiness could not be saved");
+    readyPublished = true;
+  } catch (error) {
+    // Windows 上短暂的文件占用会使原子替换失败。首次回执发出前宿主不会启动客户端，
+    // 因此不能依赖下一次请求触发重写。
+    const retry = attempt < 7 && ["EBUSY", "EACCES", "EPERM"].includes(error.code);
+    console.error(`Claude local readiness write failed: ${error.code} (${error.syscall ?? "write"}, attempt ${attempt + 1})`);
+    if (retry) return scheduleReadyWrite(Math.min(100 * 2 ** attempt, 1000), attempt + 1);
+    try { fs.unlinkSync(temporary); } catch {}
+    if (!readyPublished && runtime.managed) throw error;
   }
 }
 
 function noteClient() {
   lastClientAt = now();
-  if (!readyWriteTimer) {
-    readyWriteTimer = setTimeout(() => {
-      readyWriteTimer = undefined;
-      writeReady();
-    }, 500);
-    readyWriteTimer.unref();
-  }
+  if (!readyWriteTimer) scheduleReadyWrite(500, 0);
 }
 
 const CONV_STATE = new Map();
@@ -4188,7 +4201,7 @@ if (!gatewayOnly) outer.on("connect", (req, clientSocket, head) => {
 outer.listen(PORT, "127.0.0.1", () => {
   listeningPort = outer.address().port;
   writeReady();
-  console.log(`claude-local proxy: 127.0.0.1:${listeningPort}  mode=${MODE}`);
+  console.log(`[${now()}] claude-local proxy: 127.0.0.1:${listeningPort}  mode=${MODE}`);
 });
 
 const clientSockets = new Set();

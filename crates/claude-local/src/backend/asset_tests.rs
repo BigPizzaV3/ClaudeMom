@@ -21,7 +21,7 @@ fn staged_full_mode_runtime_boots_to_readiness() {
         .args([
             "--test",
             "--test-timeout=30000",
-            "--test-name-pattern=^managed readiness reports",
+            "--test-name-pattern=^(managed readiness reports|managed startup retries|installed templates skip cache enumeration)",
             "managed.test.mjs",
         ])
         .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("runtime"))

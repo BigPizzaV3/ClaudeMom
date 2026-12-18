@@ -55,7 +55,8 @@ const HEALTH_PATH: &str = "/__codex_claude_local/health";
 #[cfg(not(target_os = "linux"))]
 const REMOTE_INFO_PATH: &str = "/__codex_claude_local/remote";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
-const START_TIMEOUT: Duration = Duration::from_secs(12);
+// Windows 首次加载运行时和桌面资源时，文件扫描可能拉长冷启动时间。
+const START_TIMEOUT: Duration = Duration::from_secs(if cfg!(windows) { 30 } else { 12 });
 #[cfg(not(target_os = "linux"))]
 const DICTATION_PREPARE_TIMEOUT: Duration = Duration::from_secs(90);
 static OPERATION: Mutex<()> = Mutex::new(());
@@ -1413,6 +1414,24 @@ fn merge_config_patch(
     Ok(serde_json::from_value(Value::Object(fields))?)
 }
 
+fn check_backend_ready(
+    ready_file: &Path,
+    instance: &str,
+    pid: u32,
+    gateway_only: bool,
+) -> Result<u16> {
+    let bytes = fs::read(ready_file).context("未能读取就绪文件 ready.json")?;
+    let receipt = serde_json::from_slice(&bytes).context("就绪文件 ready.json 格式异常")?;
+    let port = parse_ready(&receipt, instance, pid, gateway_only)
+        .context("尚未收到本次启动的就绪信息")?;
+    let health = read_health(port).with_context(|| format!("127.0.0.1:{port} 健康检查失败"))?;
+    ensure!(
+        parse_ready(&health, instance, pid, gateway_only) == Some(port),
+        "127.0.0.1:{port} 健康检查返回的服务身份不匹配"
+    );
+    Ok(port)
+}
+
 fn wait_backend_ready(
     child: &mut Child,
     ready_file: &Path,
@@ -1422,21 +1441,16 @@ fn wait_backend_ready(
 ) -> Result<u16> {
     let deadline = Instant::now() + timeout;
     loop {
-        ensure!(
-            child.try_wait()?.is_none(),
-            "Claude 本地服务提前退出，请查看本地服务日志"
-        );
-        if let Ok(bytes) = fs::read(ready_file)
-            && let Ok(value) = serde_json::from_slice::<Value>(&bytes)
-            && let Some(port) = parse_ready(&value, instance, child.id(), gateway_only)
-            && read_health(port).is_ok_and(|health| {
-                parse_ready(&health, instance, child.id(), gateway_only) == Some(port)
-            })
-        {
-            return Ok(port);
+        if let Some(status) = child.try_wait()? {
+            bail!("Claude 本地服务提前退出（{status}）");
         }
-        ensure!(Instant::now() < deadline, "Claude 本地服务启动超时");
-        std::thread::sleep(Duration::from_millis(50));
+        match check_backend_ready(ready_file, instance, child.id(), gateway_only) {
+            Ok(port) => return Ok(port),
+            Err(error) if Instant::now() >= deadline => {
+                bail!("Claude 本地服务启动超时（{:.1} 秒）：{error:#}", timeout.as_secs_f32());
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(50)),
+        }
     }
 }
 
@@ -1625,7 +1639,9 @@ fn start_backend(
     let gateway_only = gateway_only(config.three_p_mode);
     let instance = uuid::Uuid::new_v4();
     let ready_file = root.join("ready.json");
-    let log = private_file(&root.join("proxy.log"))?;
+    let log_path = root.join("proxy.log");
+    let mut log = private_file(&log_path)
+        .with_context(|| format!("无法写入本地服务日志 {}", log_path.display()))?;
     let mut command = hidden_command(node);
     command
         .arg(root.join("proxy.mjs"))
@@ -1673,8 +1689,13 @@ fn start_backend(
     command
         .stdin(Stdio::piped())
         .stdout(log.try_clone()?)
-        .stderr(log);
-    let mut child = command.spawn().context("无法启动 Claude 本地兼容服务")?;
+        .stderr(log.try_clone()?);
+    let started_at = Instant::now();
+    let _ = writeln!(log, "claude-local: starting proxy (timeout {}s)", START_TIMEOUT.as_secs());
+    let mut child = command.spawn().map_err(|error| {
+        let _ = writeln!(log, "claude-local: spawn failed: {error}");
+        anyhow::anyhow!("无法启动 Claude 本地兼容服务：{error}。日志：{}", log_path.display())
+    })?;
     let stdin = child.stdin.take();
     let started = wait_backend_ready(
         &mut child,
@@ -1714,7 +1735,8 @@ fn start_backend(
             drop(stdin);
             let _ = child.kill();
             let _ = child.wait();
-            Err(error)
+            let _ = writeln!(log, "claude-local: startup failed after {:?}: {error:#}", started_at.elapsed());
+            Err(anyhow::anyhow!("{error:#}。日志：{}", log_path.display()))
         }
     }
 }
@@ -2606,6 +2628,18 @@ mod tests {
         )
         .unwrap();
         assert_eq!(config["deploymentMode"], json!("1p"));
+    }
+
+    #[test]
+    fn readiness_errors_distinguish_missing_invalid_and_stale_receipts() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("ready.json");
+        let error = || check_backend_ready(&file, "current", 42, false).unwrap_err().to_string();
+        assert!(error().contains("未能读取"));
+        fs::write(&file, "{").unwrap();
+        assert!(error().contains("格式异常"));
+        fs::write(&file, r#"{"instanceId":"previous"}"#).unwrap();
+        assert!(error().contains("本次启动"));
     }
 
     #[test]

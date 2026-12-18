@@ -55,6 +55,16 @@ Claude 桌面版一直有两种用法：
 3. 添加上游（或从 cc-switch 导入），选默认模型
 4. 点「启动 Claude」，进去就是登录版界面
 
+#### 本地服务启动超时或提前退出
+
+点报错旁的「打开日志目录」，查看 `proxy.log` 最后几行。每次启动本地服务都会重写这份日志，请在重试前保存需要的内容。
+
+- Windows 可在文件资源管理器地址栏输入 `%USERPROFILE%\.claude-mom\claude-local`。
+- macOS 可在访达按 `⌘⇧G`，输入 `~/.claude-mom/claude-local`。
+- 如果设置过 `CLAUDE_MOM_STATE_DIR`，日志在该目录的 `claude-local` 子目录。宿主的启动和自动接管记录在上一级的 `claude-mom.log`。
+
+`readiness write failed` 表示写入就绪文件时遇到错误。短暂占用会自动重试，若仍失败，请检查目录写入权限及文件占用情况。若提示 `127.0.0.1` 健康检查失败，请检查安全软件是否拦截了 Node.js 的本机连接。反馈问题时请附上报错和最近几行启动日志，隐去用户名、密钥和私人路径，避免上传整个数据目录。
+
 ### Linux 3p 网关
 
 Linux 目前只提供 3p 网关模式，在 Ubuntu 24.04 amd64 上使用官方 `claude-desktop 6.28899.6` amd64 `.deb` 验证过。安装 Node.js 22 或更新版本，在 ClaudeMom 里添加上游、选好默认模型，再点「启动 Claude」。3p 网关支持 Anthropic Messages 和 OpenAI Responses，无需配置系统证书。

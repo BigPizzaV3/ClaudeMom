@@ -252,6 +252,63 @@ after(async () => {
   await new Promise((resolve) => gateway?.close(resolve));
 });
 
+test("managed startup retries a temporarily locked ready file before any client connects", async () => {
+  const hook = path.join(root, "lock-ready.cjs");
+  fs.writeFileSync(hook, `
+    const fs = require('node:fs');
+    const rename = fs.renameSync;
+    fs.renameSync = (from, to) => {
+      if (to === process.env.CLAUDE_LOCAL_READY_FILE) {
+        fs.renameSync = rename;
+        throw Object.assign(new Error('sharing violation'), { code: 'EPERM' });
+      }
+      return rename(from, to);
+    };
+  `);
+  const instance = await start({ NODE_OPTIONS: `--require=${JSON.stringify(hook)}` });
+  try {
+    const health = await request(instance, "/__codex_claude_local/health");
+    assert.equal(health.json.instanceId, instance.instanceId);
+    assert.match(instance.output(), /EPERM/);
+    assert.doesNotMatch(instance.output(), /test-local-gateway-token/);
+  } finally {
+    await stop(instance);
+  }
+});
+
+test("installed templates skip cache enumeration while explicit recordings retain cached translations", async () => {
+  const runtimeDir = path.join(root, "cache-test-runtime");
+  fs.cpSync(path.join(root, "runtime"), runtimeDir, { recursive: true });
+  fs.writeFileSync(path.join(runtimeDir, "mock", ".codex-plus-template"), "");
+  const cache = path.join(runtimeDir, ".cache");
+  fs.mkdirSync(cache, { recursive: true });
+  fs.writeFileSync(path.join(cache, "locale.json"), JSON.stringify({ url: "claude.ai/i18n/s/zh-Hans.json?v=1", status: 200 }));
+  fs.writeFileSync(path.join(cache, "locale"), JSON.stringify({ message: "recorded" }));
+  const hook = path.join(root, "track-cache.cjs");
+  fs.writeFileSync(hook, `
+    const fs = require('node:fs');
+    const list = fs.readdirSync;
+    fs.readdirSync = (dir, ...args) => {
+      if (require('node:path').basename(dir) === '.cache') fs.writeFileSync(dir + '.scanned', '1');
+      return list(dir, ...args);
+    };
+  `);
+  for (const explicit of [false, true]) {
+    const instance = await start({
+      NODE_OPTIONS: `--require=${JSON.stringify(hook)}`,
+      CLAUDE_LOCAL_CACHE_DIR: cache,
+      CLAUDE_LOCAL_RECORDED_DIR: explicit ? runtimeDir : "",
+    }, runtimeDir);
+    try {
+      assert.equal(fs.existsSync(`${cache}.scanned`), explicit);
+      const catalog = await request(instance, "/i18n/s/zh-Hans.json", { host: "claude.ai" });
+      assert.equal(catalog.json.message, explicit ? "recorded" : "translated");
+    } finally {
+      await stop(instance);
+    }
+  }
+});
+
 test("managed readiness reports an assigned port and health polling is not client traffic", async () => {
   const first = await request(service, "/__codex_claude_local/health");
   const second = await request(service, "/__codex_claude_local/health");
