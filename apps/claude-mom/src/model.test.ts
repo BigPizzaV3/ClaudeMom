@@ -2,9 +2,9 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
-  claudeState, compareVersions, configInputText, configValues, countUnlockedCapabilities,
+  canRepairDictation, claudeState, compareVersions, configInputText, configValues, countUnlockedCapabilities,
   desktopLaunchReady, emptyProfile, extensionRuntimeNote, extensionsPage, formatWindow, hostOf,
-  LINUX_MODE_LABEL, localizedText, normalizeModels, parseConfigInput, platformForStatus,
+  LINUX_MODE_LABEL, localizedText, needsDictationDownload, normalizeModels, parseConfigInput, platformForStatus,
   profileProblem, SECRET_MASK, settingsVisibility, setupSteps, showStatusWarning, showVoiceSettings,
   sideModeLabel, supportsOneP, templateLabel, type ClaudeStatus, type ExtensionConfigField, type ExtensionInfo,
 } from "./model.ts";
@@ -234,6 +234,20 @@ test("Linux first run shows one upstream warning and preserves independent diagn
   assert.equal(showStatusWarning({ ...linux, warning: "需要上游", warningIsUpstream: true }, steps), false);
   assert.equal(showStatusWarning({ ...linux, warning: "无法读取 app.asar" }, steps), true);
   assert.equal(showStatusWarning({ ...linux, warning: "需要上游", warningIsUpstream: true }, []), true);
+});
+
+test("dictation repair and download entries stay available after interrupted setup", () => {
+  const withVoice = (patch: Partial<ClaudeStatus> = {}) => status({
+    config: { ...status().config, voiceInput: true },
+    ...patch,
+  });
+  assert.equal(canRepairDictation(withVoice({ dictationCompatReady: false })), true);
+  assert.equal(canRepairDictation(withVoice({ dictationCompatReady: true })), false);
+  assert.equal(canRepairDictation(withVoice({ dictationCompatReady: false, config: { ...status().config, voiceInput: false } })), false);
+  assert.equal(canRepairDictation(withVoice({ dictationCompatReady: false, capabilities: { ...macosCapabilities, supportsDictation: false } })), false);
+  assert.equal(needsDictationDownload(withVoice({ dictationReady: false })), true);
+  assert.equal(needsDictationDownload(withVoice({ dictationReady: true })), false);
+  assert.equal(needsDictationDownload(withVoice({ dictationReady: false, capabilities: linuxCapabilities })), false);
 });
 
 test("Linux 本机版只显示 3p 能力，并识别待恢复的 Profile", () => {

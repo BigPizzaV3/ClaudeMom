@@ -304,6 +304,8 @@ export type ClaudeStatus = {
   templates?: Array<{ build: string; builtAt: number | null }>;
   nodeAvailable: boolean;
   dictationReady: boolean;
+  /** 听写兼容资源（页面脚本补丁）是否已准备完成。 */
+  dictationCompatReady?: boolean;
   config: ClaudeConfig;
   models: string[];
   contextWindow?: number | null;
@@ -464,6 +466,26 @@ export function showStatusWarning(status: ClaudeStatus | null, steps: ReadonlyAr
   if (!steps.length) return true;
   return status.capabilities?.supportsOneP === false &&
     !(status.warningIsUpstream && steps.some((step) => step.id === "upstream"));
+}
+
+/** 听写兼容资源准备失败/下载中断时，界面应重新提供「重新准备」入口。 */
+export function canRepairDictation(status: ClaudeStatus | null): boolean {
+  return Boolean(
+    status &&
+    status.config.voiceInput &&
+    status.capabilities?.supportsDictation !== false &&
+    status.dictationCompatReady === false,
+  );
+}
+
+/** 模型缺失且开关已打开时，提示去语音设置里下载/重试。 */
+export function needsDictationDownload(status: ClaudeStatus | null): boolean {
+  return Boolean(
+    status &&
+    status.config.voiceInput &&
+    status.capabilities?.supportsDictation !== false &&
+    !status.dictationReady,
+  );
 }
 
 /** 启动前还差什么：按顺序列出，界面逐条给按钮。 */

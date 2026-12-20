@@ -124,33 +124,60 @@ function patchBundle(input, { anchors, replacements, runtime }) {
   return Buffer.from(patched + runtime);
 }
 
+const recorderPatch = {
+  anchors: ['async startWithStream(', "setupPcmCapture(){", 'this.scriptProcessorNode.onaudioprocess=e=>{'],
+  replacements: [[resumeOriginal, resumeReplacement]],
+  runtime: resumeRuntime,
+};
+const facadePatch = {
+  anchors: [
+    "async start(...e){let t=e[2],n=fD.getState()",
+    'context:"voice machinery chunk load failed on dictation start()"',
+    "a===sk&&(XS(null),fD.getState().startIsWaiting&&Vf.stop())",
+  ],
+  replacements: [
+    [pendingOriginal, pendingReplacement],
+    [loadOriginal, loadReplacement],
+    [startOriginal, startReplacement],
+  ],
+  runtime: facadeRuntime,
+};
+
+function unpatchBundle(input, { anchors, replacements, runtime }) {
+  const source = Buffer.isBuffer(input) ? input.toString("utf8") : String(input);
+  if (!source.endsWith(runtime) || count(source, patchMarker) !== 1) {
+    throw new Error("Dictation startup asset does not contain the expected patch");
+  }
+  let original = source.slice(0, source.length - runtime.length);
+  if (anchors.some((anchor) => count(original, anchor) !== 1)) {
+    throw new Error("Dictation startup asset patch is incomplete");
+  }
+  for (const [before, after] of replacements) {
+    if (count(original, after) !== 1 || count(original, before) !== 0) {
+      throw new Error("Dictation startup asset patch is ambiguous");
+    }
+    original = original.replace(after, before);
+  }
+  if (!patchBundle(original, { anchors, replacements, runtime }).equals(Buffer.from(source))) {
+    throw new Error("Dictation startup asset patch cannot be reversed");
+  }
+  return Buffer.from(original, "utf8");
+}
+
 export function patchRecorderBundle(input) {
-  return patchBundle(input, {
-    anchors: ['async startWithStream(', "setupPcmCapture(){", 'this.scriptProcessorNode.onaudioprocess=e=>{'],
-    replacements: [[resumeOriginal, resumeReplacement]],
-    runtime: resumeRuntime,
-  });
+  return patchBundle(input, recorderPatch);
 }
 
 export function patchFacadeBundle(input) {
-  return patchBundle(input, {
-    anchors: [
-      "async start(...e){let t=e[2],n=fD.getState()",
-      'context:"voice machinery chunk load failed on dictation start()"',
-      "a===sk&&(XS(null),fD.getState().startIsWaiting&&Vf.stop())",
-    ],
-    replacements: [
-      [pendingOriginal, pendingReplacement],
-      [loadOriginal, loadReplacement],
-      [startOriginal, startReplacement],
-    ],
-    runtime: facadeRuntime,
-  });
+  return patchBundle(input, facadePatch);
 }
 
+const unpatchRecorderBundle = (input) => unpatchBundle(input, recorderPatch);
+const unpatchFacadeBundle = (input) => unpatchBundle(input, facadePatch);
+
 export const startupAssets = [
-  { name: "cca745a7a-BZDG7lE7.js", patch: patchRecorderBundle },
-  { name: "shared-33-DE0321kK.js", patch: patchFacadeBundle },
+  { name: "cca745a7a-BZDG7lE7.js", patch: patchRecorderBundle, unpatch: unpatchRecorderBundle },
+  { name: "shared-33-DE0321kK.js", patch: patchFacadeBundle, unpatch: unpatchFacadeBundle },
 ].map((asset) => ({
   ...asset,
   url: `${assetRoot}${asset.name}`,
@@ -184,11 +211,63 @@ function validMeta(meta, key) {
     typeof meta.headers?.["content-type"] === "string" && !meta.headers?.["content-encoding"];
 }
 
-function readAssetCache(bodyPath, metaPath, key) {
-  if (!fs.existsSync(bodyPath) || !fs.existsSync(metaPath)) throw new Error("Dictation startup asset cache is incomplete");
-  const meta = JSON.parse(fs.readFileSync(metaPath, "utf8"));
-  if (!validMeta(meta, key)) throw new Error("Dictation startup asset cache metadata does not match the target URL");
-  return { body: fs.readFileSync(bodyPath), meta };
+function cacheMetaFor(key, body) {
+  return {
+    status: 200,
+    url: key,
+    headers: {
+      "content-type": "text/javascript; charset=utf-8",
+      "content-length": String(body.length),
+      "cache-control": "no-store",
+    },
+  };
+}
+
+function readMeta(metaPath) {
+  try {
+    return JSON.parse(fs.readFileSync(metaPath, "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+function writeFileAtomic(filePath, data, mode = 0o600) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
+  const temporary = `${filePath}.tmp-${process.pid}-${crypto.randomBytes(4).toString("hex")}`;
+  let descriptor;
+  try {
+    descriptor = fs.openSync(temporary, "wx", mode);
+    fs.writeFileSync(descriptor, data);
+    fs.fsyncSync(descriptor);
+    fs.closeSync(descriptor);
+    descriptor = undefined;
+    fs.renameSync(temporary, filePath);
+  } catch (error) {
+    if (descriptor !== undefined) {
+      try { fs.closeSync(descriptor); } catch {}
+    }
+    try { fs.unlinkSync(temporary); } catch {}
+    throw error;
+  }
+}
+
+function writeAsset(bodyPath, metaPath, { body, meta }) {
+  writeFileAtomic(bodyPath, body);
+  writeFileAtomic(metaPath, `${JSON.stringify(meta)}\n`);
+}
+
+function cleanupTemporaryFiles(directory) {
+  let entries;
+  try {
+    entries = fs.readdirSync(directory, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const entry of entries) {
+    if (entry.isFile() && entry.name.includes(".tmp-")) {
+      try { fs.unlinkSync(path.join(directory, entry.name)); } catch {}
+    }
+  }
 }
 
 const simpleCacheMagic = Buffer.from("305c72a71b6dfbfc", "hex");
@@ -215,26 +294,67 @@ export function extractElectronStartupAsset(bytes, asset) {
 
 function readElectronAsset(cacheDir, asset) {
   if (!fs.existsSync(cacheDir)) return null;
+  let entries;
+  try {
+    entries = fs.readdirSync(cacheDir, { withFileTypes: true });
+  } catch {
+    return null;
+  }
   const matches = [];
-  for (const entry of fs.readdirSync(cacheDir, { withFileTypes: true })) {
+  for (const entry of entries) {
     if (!entry.isFile() || !entry.name.endsWith("_0")) continue;
     const bytes = fs.readFileSync(path.join(cacheDir, entry.name));
-    const body = extractElectronStartupAsset(bytes, asset);
+    let body;
+    try {
+      body = extractElectronStartupAsset(bytes, asset);
+    } catch {
+      // A partially written Electron cache entry can be ignored; fall back to
+      // another valid entry or the download source.
+      continue;
+    }
     if (!body) continue;
     asset.patch(body);
     matches.push(body);
   }
   if (!matches.length) return null;
   if (matches.some((body) => !body.equals(matches[0]))) throw new Error("Multiple different dictation startup assets are cached");
-  return {
-    body: matches[0],
-    meta: { status: 200, url: asset.url.replace(/^https:\/\//, ""), headers: { "content-type": "text/javascript; charset=utf-8" } },
-  };
+  const body = matches[0];
+  return { body, meta: cacheMetaFor(asset.url.replace(/^https:\/\//, ""), body) };
 }
 
-function writeAsset(bodyPath, metaPath, { body, meta }) {
-  fs.writeFileSync(bodyPath, body, { mode: 0o600 });
-  fs.writeFileSync(metaPath, `${JSON.stringify(meta)}\n`, { mode: 0o600 });
+function readCachedAsset(paths, asset, { backup }) {
+  const bodyPath = backup ? paths.backupBody : paths.body;
+  const metaPath = backup ? paths.backupMeta : paths.meta;
+  if (!fs.existsSync(bodyPath)) return null;
+  let body;
+  try {
+    body = fs.readFileSync(bodyPath);
+  } catch {
+    return null;
+  }
+  const marked = body.includes(Buffer.from(patchMarker));
+  if (backup && marked) return null;
+  let patched;
+  let original = body;
+  try {
+    patched = asset.patch(body);
+    if (marked) {
+      if (!patched.equals(body)) return null;
+      original = asset.unpatch(body);
+    }
+  } catch {
+    return null;
+  }
+  const meta = readMeta(metaPath);
+  const metaValid = validMeta(meta, paths.key);
+  return {
+    body,
+    patched: marked ? body : patched,
+    original,
+    isPatched: marked,
+    meta: metaValid ? meta : cacheMetaFor(paths.key, marked ? original : body),
+    metaValid,
+  };
 }
 
 const defaultElectronCache = path.join(os.homedir(), "Library", "Application Support", "Claude", "Cache", "Cache_Data");
@@ -282,6 +402,12 @@ async function downloadAsset(asset, fetchAsset) {
   };
 }
 
+async function sourceAsset({ electronCacheDir, fetchAsset, asset }) {
+  const cached = readElectronAsset(electronCacheDir, asset);
+  if (cached) return cached;
+  return downloadAsset(asset, fetchAsset);
+}
+
 export async function applyStartupPatches({
   cacheDir = path.join(here, ".cache"),
   electronCacheDir = defaultElectronCache,
@@ -290,33 +416,70 @@ export async function applyStartupPatches({
   // 先验证全部资源与备份，再写入，避免版本不匹配时留下部分补丁。
   const prepared = await Promise.all(startupAssets.map(async (asset) => {
     const paths = pathsFor(cacheDir, asset);
-    const current = fs.existsSync(paths.body) || fs.existsSync(paths.meta)
-      ? readAssetCache(paths.body, paths.meta, paths.key)
-      : readElectronAsset(electronCacheDir, asset) ?? await downloadAsset(asset, fetchAsset);
-    const patched = asset.patch(current.body);
-    const hasBackup = fs.existsSync(paths.backupBody) || fs.existsSync(paths.backupMeta);
-    const original = hasBackup ? readAssetCache(paths.backupBody, paths.backupMeta, paths.key) : current;
-    if (original.body.includes(Buffer.from(patchMarker))) throw new Error("Dictation startup asset has no original reversible backup");
-    if (!asset.patch(original.body).equals(patched)) throw new Error("Dictation startup asset backup does not match the local asset");
-    return { asset, paths, original, patched, hasBackup, unchanged: current.body.equals(patched) };
+    const current = readCachedAsset(paths, asset, { backup: false });
+    const backup = readCachedAsset(paths, asset, { backup: true });
+    let original;
+    let originalMeta;
+    let patched;
+
+    if (backup) {
+      original = backup.body;
+      originalMeta = backup.meta;
+      patched = asset.patch(original);
+    } else if (current && !current.isPatched) {
+      original = current.body;
+      originalMeta = current.meta;
+      patched = current.patched;
+    } else if (current && current.isPatched) {
+      // Patched cache body is valid but its reversible backup is missing;
+      // reverse the patch locally so restore works again without the network.
+      original = current.original;
+      originalMeta = current.meta;
+      patched = current.body;
+    } else {
+      const source = await sourceAsset({ electronCacheDir, fetchAsset, asset });
+      original = source.body;
+      originalMeta = source.meta;
+      patched = asset.patch(original);
+    }
+
+    return { asset, paths, original, originalMeta, patched, current, backup };
   }));
-  for (const { paths, original, patched, hasBackup } of prepared) {
-    fs.mkdirSync(paths.backupDir, { recursive: true, mode: 0o700 });
-    if (!hasBackup) writeAsset(paths.backupBody, paths.backupMeta, original);
-    writeAsset(paths.body, paths.meta, { body: patched, meta: original.meta });
+
+  for (const { paths, original, originalMeta, patched, current, backup } of prepared) {
+    cleanupTemporaryFiles(path.dirname(paths.body));
+    cleanupTemporaryFiles(paths.backupDir);
+    if (original && (!backup || !backup.body.equals(original) || !backup.metaValid)) {
+      writeAsset(paths.backupBody, paths.backupMeta, {
+        body: original,
+        meta: validMeta(originalMeta, paths.key) ? originalMeta : cacheMetaFor(paths.key, original),
+      });
+    }
+    const currentValid = current && current.body.equals(patched) && current.metaValid;
+    if (!currentValid) {
+      const meta = original && validMeta(originalMeta, paths.key)
+        ? originalMeta
+        : cacheMetaFor(paths.key, original ?? patched);
+      writeAsset(paths.body, paths.meta, { body: patched, meta });
+    }
   }
-  return prepared.map(({ asset, unchanged }) => ({ asset: asset.name, status: unchanged ? "already-patched" : "patched" }));
+  return prepared.map(({ asset, current, patched }) => ({
+    asset: asset.name,
+    status: current && current.isPatched && current.body.equals(patched) ? "already-patched" : "patched",
+  }));
 }
 
 export function restoreStartupPatches({ cacheDir = path.join(here, ".cache") } = {}) {
   const prepared = startupAssets.map((asset) => {
     const paths = pathsFor(cacheDir, asset);
-    const original = readAssetCache(paths.backupBody, paths.backupMeta, paths.key);
-    if (original.body.includes(Buffer.from(patchMarker))) throw new Error("Saved dictation startup asset is not the original version");
+    const original = readCachedAsset(paths, asset, { backup: true });
+    if (!original) throw new Error("Saved dictation startup asset is not the original version");
     asset.patch(original.body);
     return { paths, original };
   });
-  for (const { paths, original } of prepared) writeAsset(paths.body, paths.meta, original);
+  for (const { paths, original } of prepared) {
+    writeAsset(paths.body, paths.meta, { body: original.body, meta: original.meta });
+  }
   return "restored";
 }
 
