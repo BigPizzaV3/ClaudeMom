@@ -398,6 +398,7 @@ mod tests {
             templates: Vec::new(),
             node_available: true,
             dictation_ready: false,
+            dictation_compat_ready: false,
             config: Default::default(),
             models: Vec::new(),
             context_window: None,

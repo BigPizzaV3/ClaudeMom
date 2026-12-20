@@ -129,6 +129,83 @@ test("an unsupported downloaded drain asset is refused without writing cache fil
   }
 });
 
+test("incomplete, corrupt, and backup-less cache states self-heal", async () => {
+  const root = tempDir();
+  try {
+    const cacheDir = path.join(root, "proxy-cache");
+    const electronCacheDir = path.join(root, "electron-cache");
+    fs.mkdirSync(electronCacheDir);
+    fs.writeFileSync(path.join(electronCacheDir, "entry_0"), fixtureElectronEntry(fixtureBundle()));
+    const assetName = crypto.createHash("sha1").update(assetKey).digest("hex");
+    const assetPath = path.join(cacheDir, assetName);
+    const metadata = {
+      status: 200,
+      headers: { "content-type": "text/javascript; charset=utf-8" },
+      url: assetKey,
+    };
+
+    // A patched cache body without meta or backup can be reversed back into a
+    // reversible original and restored.
+    fs.mkdirSync(cacheDir, { recursive: true });
+    fs.writeFileSync(assetPath, patchDictationBundle(fixtureBundle()));
+    assert.equal(await applyPatch({ cacheDir, electronCacheDir: path.join(root, "missing") }), "already-patched");
+    assert.equal(restorePatch({ cacheDir }), "restored");
+    assert.deepEqual(fs.readFileSync(assetPath), fixtureBundle());
+
+    // Body present but metadata missing (interrupted first write).
+    fs.writeFileSync(assetPath, fixtureBundle());
+    fs.rmSync(`${assetPath}.json`, { force: true });
+    assert.equal(await applyPatch({ cacheDir, electronCacheDir }), "patched");
+    assert.equal(restorePatch({ cacheDir }), "restored");
+    assert.deepEqual(fs.readFileSync(assetPath), fixtureBundle());
+
+    // Corrupt/truncated body with valid metadata falls back to Electron cache.
+    fs.writeFileSync(assetPath, Buffer.from("truncated"));
+    fs.writeFileSync(`${assetPath}.json`, JSON.stringify(metadata));
+    assert.equal(await applyPatch({ cacheDir, electronCacheDir }), "patched");
+    assert.equal(restorePatch({ cacheDir }), "restored");
+    assert.deepEqual(fs.readFileSync(assetPath), fixtureBundle());
+
+    // Backup body remains usable when only its metadata file was lost.
+    const backupDir = path.join(cacheDir, ".dictation-drain-backup");
+    fs.writeFileSync(assetPath, patchDictationBundle(fixtureBundle()));
+    fs.rmSync(path.join(backupDir, `${assetName}.json`), { force: true });
+    assert.equal(await applyPatch({ cacheDir, electronCacheDir: path.join(root, "missing") }), "already-patched");
+    assert.equal(restorePatch({ cacheDir }), "restored");
+    assert.deepEqual(fs.readFileSync(assetPath), fixtureBundle());
+
+    // Stale atomic-write temp files are cleaned up.
+    fs.writeFileSync(path.join(cacheDir, `${assetName}.tmp-9999-dead`), "stale");
+    await applyPatch({ cacheDir, electronCacheDir });
+    assert.equal(fs.readdirSync(cacheDir).some((name) => name.includes(".tmp-")), false);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a corrupt Electron cache entry is skipped and the clean asset is downloaded", async () => {
+  const root = tempDir();
+  try {
+    const cacheDir = path.join(root, "proxy-cache");
+    const electronCacheDir = path.join(root, "electron-cache");
+    fs.mkdirSync(electronCacheDir);
+    fs.writeFileSync(path.join(electronCacheDir, "broken_0"), Buffer.from(`1/0/${assetUrl}broken`));
+    let fetched = 0;
+    const fetchAsset = async () => {
+      fetched += 1;
+      return new Response(fixtureBundle(), {
+        status: 200,
+        headers: { "content-type": "text/javascript; charset=utf-8" },
+      });
+    };
+    assert.equal(await applyPatch({ cacheDir, electronCacheDir, fetchAsset }), "patched");
+    assert.equal(fetched, 1);
+    assert.equal(restorePatch({ cacheDir }), "restored");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("local asset cache upgrades the previous 30-second patch without replacing its backup", async () => {
   const root = tempDir();
   try {

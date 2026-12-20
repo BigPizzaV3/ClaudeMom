@@ -220,6 +220,8 @@ pub struct ClaudeLocalStatus {
     pub templates: Vec<TemplateVersion>,
     pub node_available: bool,
     pub dictation_ready: bool,
+    /// 听写兼容资源（页面脚本补丁）是否已准备完成；与 SenseVoice 模型是否就绪分开报告。
+    pub dictation_compat_ready: bool,
     pub config: ClaudeLocalSettings,
     pub models: Vec<String>,
     /// 当前默认模型实际下发的窗口（供应商声明值）；`None` 表示未声明，Claude 按 200k 处理。
@@ -1306,6 +1308,16 @@ pub fn status_with_capabilities() -> Result<(ClaudeLocalStatus, crate::ClaudeLoc
         Err(error) => (Vec::new(), Vec::new(), None, Some(format!("{error:#}"))),
     };
     let mut warning_is_upstream = false;
+    let compatibility_warning = (config.enabled
+        && config.voice_input
+        && crate::capabilities::FULL_MODE_PLATFORM)
+        .then(|| {
+            fs::read_to_string(root.join("compatibility-warning.txt"))
+                .ok()
+                .filter(|text| !text.is_empty())
+        })
+        .flatten();
+    let dictation_compat_ready = compatibility_warning.is_none();
     let warning = if platform.warning.is_some() {
         platform.warning
     } else if let Some(warning) = runtime
@@ -1330,10 +1342,8 @@ pub fn status_with_capabilities() -> Result<(ClaudeLocalStatus, crate::ClaudeLoc
         && !platform.dictation_ready
     {
         Some("本地听写尚未就绪，请在语音设置中启用 SenseVoice 并准备模型".into())
-    } else if crate::capabilities::FULL_MODE_PLATFORM {
-        fs::read_to_string(root.join("compatibility-warning.txt"))
-            .ok()
-            .filter(|text| !text.is_empty())
+    } else if compatibility_warning.is_some() {
+        compatibility_warning
     } else {
         None
     };
@@ -1354,6 +1364,7 @@ pub fn status_with_capabilities() -> Result<(ClaudeLocalStatus, crate::ClaudeLoc
         templates: platform.templates,
         node_available: node_runtime().is_some(),
         dictation_ready: platform.dictation_ready,
+        dictation_compat_ready,
         config,
         models,
         context_window,
