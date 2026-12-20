@@ -92,6 +92,18 @@ test("Chat multipart → previews → multimodal completion2 and history, withou
   assert.throws(() => send(api, login(api), conv, {}), { status: 404 });
 });
 
+test("Chat WebP upload and preview remain original while Responses sends JPEG", async () => {
+  const api = instance(), cookie = login(api), conv = conversation();
+  const bytes = Buffer.from("UklGRhwAAABXRUJQVlA4TA8AAAAvAQAAEAcQ/Y8CBiKi/wEA", "base64");
+  const image = await post(api, cookie, upload, bytes, "image/webp", "截图.webp");
+  assert.equal(image.status, 200);
+  const prepared = send(api, cookie, conv, { files: [image.data.file_uuid] });
+  const mapped = toResponsesRequest({ model: "test", messages: prepared.messages });
+  assert.match(mapped.input[0].content[0].image_url, /^data:image\/jpeg;base64,\/9j\//);
+  assert.equal(prepared.messages[0].content[0].source.media_type, "image/webp");
+  assert.deepEqual((await request(api, cookie, image.data.preview_asset.url)).data, bytes);
+});
+
 test("Cowork form and organization contents are local to the uploading browser and instance", async () => {
   const api = instance(), cookie = login(api), other = login(api), second = instance();
   const uploaded = await post(api, cookie, `${root}/cowork/attachments`);

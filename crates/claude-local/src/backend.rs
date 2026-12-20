@@ -91,7 +91,7 @@ pub struct TemplateVersion {
     pub built_at: Option<u64>,
 }
 
-// 网关只加载四个模块。原版完整模式包含这四项和下面的页面资源。
+// 纯网关与完整模式共用的模块和按需加载的 WebP 转换器。
 #[cfg(test)]
 mod asset_tests;
 
@@ -100,6 +100,8 @@ pub(crate) const GATEWAY_ASSETS: &[(&str, &[u8])] = &[
     ("runtime.mjs", include_bytes!("../runtime/runtime.mjs")),
     ("gateway.mjs", include_bytes!("../runtime/gateway.mjs")),
     ("responses.mjs", include_bytes!("../runtime/responses.mjs")),
+    ("webp.mjs", include_bytes!("../runtime/webp.mjs")),
+    ("webp-codec.wasm", include_bytes!("../runtime/webp-codec.wasm")),
 ];
 
 #[cfg(any(not(target_os = "linux"), test))]
@@ -618,7 +620,7 @@ fn write_assets(
     Ok(())
 }
 
-/// Linux 3p 仅安装代理使用的 JS 模块，不展开录制模板、词表和内置扩展。
+/// Linux 3p 仅安装网关模块和图片转换器，不展开录制模板、词表和内置扩展。
 #[cfg(target_os = "linux")]
 fn install_gateway_assets(root: &Path) -> Result<()> {
     write_assets(root, GATEWAY_ASSETS.iter())

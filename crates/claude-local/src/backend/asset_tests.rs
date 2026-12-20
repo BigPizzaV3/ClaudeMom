@@ -37,6 +37,31 @@ fn staged_full_mode_runtime_boots_to_readiness() {
     );
 }
 
+#[test]
+fn staged_gateway_converts_webp_without_external_modules() {
+    let Some(node) = super::node_runtime() else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    super::write_assets(dir.path(), GATEWAY_ASSETS.iter()).unwrap();
+    let script = r#"
+        import { prepareResponsesRequest } from './responses.mjs';
+        const source = { type: "base64", media_type: "image/webp",
+            data: "UklGRh4AAABXRUJQVlA4TBEAAAAvAkAAAAfQmz70vP+BiOh/AAA=" };
+        const messages = [{ role: "user", content: [{ type: "image", source }] }];
+        const request = await prepareResponsesRequest({ model: "fixture", messages });
+        if (!request.input[0].content[0].image_url.startsWith("data:image/jpeg;base64,/9j/")) {
+            throw new Error("Expected a JPEG data URL");
+        }
+    "#;
+    let result = Command::new(node)
+        .args(["--input-type=module", "-e", script])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+}
+
 /// 读取静态 import/export from 和动态 import() 的相对字面量，允许换行。
 fn local_imports(source: &str, include_dynamic: bool) -> Vec<&str> {
     let mut modules = Vec::new();

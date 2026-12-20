@@ -41,8 +41,11 @@ for (const [format, prefix] of [["anthropic", ""], ["openai_responses", "/v1"], 
   test("3p " + format + prefix + " isolates credentials, routes and state", (t) => exerciseGateway(t, format, prefix));
 }
 
-test("a four-module gateway serves all routes without a managed state file", (t) =>
+test("an isolated gateway serves all routes without a managed state file", (t) =>
   exerciseGateway(t, "anthropic", "", true));
+
+test("an isolated Responses gateway includes the WebP converter", (t) =>
+  exerciseGateway(t, "openai_responses", "/v1", true));
 
 async function startGatewayFixture(t, format, prefix, isolated) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "claude-local-gateway-"));
@@ -103,7 +106,7 @@ async function startGatewayFixture(t, format, prefix, isolated) {
   if (isolated) {
     const gatewayDir = path.join(root, "gateway");
     await fs.mkdir(gatewayDir);
-    for (const name of ["proxy.mjs", "runtime.mjs", "gateway.mjs", "responses.mjs"]) {
+    for (const name of ["proxy.mjs", "runtime.mjs", "gateway.mjs", "responses.mjs", "webp.mjs", "webp-codec.wasm"]) {
       await fs.copyFile(new URL("./" + name, import.meta.url), path.join(gatewayDir, name));
     }
     proxy = path.join(gatewayDir, "proxy.mjs");
@@ -225,6 +228,20 @@ async function exerciseGateway(t, format, prefix, isolated = false) {
     if (format === "openai_responses") assert.ok(sent.body.input);
   }
   assert.equal(requests.length, 2);
+
+  const screenshot = { type: "image", source: { type: "base64", media_type: "image/webp",
+    data: "UklGRh4AAABXRUJQVlA4TBEAAAAvAkAAAAfQmz70vP+BiOh/AAA=" } };
+  const replay = await fetch(endpoint + "/v1/messages", {
+    method: "POST", headers: auth,
+    body: JSON.stringify({ model: "fixture-model", max_tokens: 64, messages: [
+      { role: "user", content: [screenshot] }, { role: "assistant", content: "OK" },
+      { role: "user", content: "/compact" },
+    ] }),
+  });
+  assert.equal(replay.status, 200, await replay.text());
+  const replayed = requests.at(-1).body;
+  if (format === "anthropic") assert.deepEqual(replayed.messages[0].content[0], screenshot);
+  else assert.match(replayed.input[0].content[0].image_url, /^data:image\/jpeg;base64,\/9j\//);
 
   // 拒绝隧道，验证 stdin 关闭后进程退出且用户文件未改变。
   const tunneled = await new Promise((resolve, reject) => {
