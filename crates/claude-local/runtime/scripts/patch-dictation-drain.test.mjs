@@ -174,10 +174,17 @@ test("incomplete, corrupt, and backup-less cache states self-heal", async () => 
     assert.equal(restorePatch({ cacheDir }), "restored");
     assert.deepEqual(fs.readFileSync(assetPath), fixtureBundle());
 
-    // Stale atomic-write temp files are cleaned up.
-    fs.writeFileSync(path.join(cacheDir, `${assetName}.tmp-9999-dead`), "stale");
+    // Never remove other writers' files from the shared proxy cache.
+    const stale = path.join(cacheDir, `${assetName}.tmp-9999-deadbeef`);
+    const recent = path.join(cacheDir, `${assetName}.json.tmp-1234-01234567`);
+    const unrelated = path.join(cacheDir, "unrelated.tmp-9999-deadbeef");
+    for (const file of [stale, recent, unrelated]) fs.writeFileSync(file, "test");
+    for (const file of [stale, unrelated]) fs.utimesSync(file, 1, 1);
     await applyPatch({ cacheDir, electronCacheDir });
-    assert.equal(fs.readdirSync(cacheDir).some((name) => name.includes(".tmp-")), false);
+    assert.equal(fs.existsSync(stale), false);
+    assert.equal(fs.existsSync(recent), true);
+    assert.equal(fs.existsSync(unrelated), true);
+    assert.equal(JSON.parse(fs.readFileSync(`${assetPath}.json`)).headers["content-length"], String(fs.statSync(assetPath).size));
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

@@ -248,6 +248,11 @@ test("dictation repair and download entries stay available after interrupted set
   assert.equal(needsDictationDownload(withVoice({ dictationReady: false })), true);
   assert.equal(needsDictationDownload(withVoice({ dictationReady: true })), false);
   assert.equal(needsDictationDownload(withVoice({ dictationReady: false, capabilities: linuxCapabilities })), false);
+  for (const mode of [{ threePMode: true }, { enabled: false }]) {
+    const inactive = withVoice({ config: { ...status().config, voiceInput: true, ...mode }, dictationReady: false, dictationCompatReady: false });
+    assert.equal(canRepairDictation(inactive), false);
+    assert.equal(needsDictationDownload(inactive), false);
+  }
 });
 
 test("Linux 本机版只显示 3p 能力，并识别待恢复的 Profile", () => {

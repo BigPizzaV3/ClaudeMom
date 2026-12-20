@@ -94,6 +94,8 @@ npm run tauri -- build --bundles deb
 
 OpenAI Responses 在本机转换文本、图片、PDF、函数工具调用和流式回复，无需额外的协议转换代理。模型填写上游实际接受的模型 ID。导入 cc-switch 的 Claude Desktop Responses 配置时，会把 Claude 模型别名换成路由对应的实际模型；导入 Codex 配置时，读取当前供应商的地址、API Key 和模型。仅支持 API Key 配置，托管 OAuth 或官方账号登录条目会跳过。
 
+使用 Responses 时，消息和工具结果里的内嵌 WebP 截图会在本机转为 JPEG，兼容只接收 JPEG 或 PNG 的上游。已有会话重发历史消息或使用 `/compact` 时同样生效，无需改写历史文件。原图、预览和 Anthropic Messages 请求保持不变。
+
 Responses 适配暂不支持 Anthropic 托管工具、`tool_reference` 内容块或非空 `stop_sequences`，遇到这些请求会明确报错。OpenAI Chat Completions 和 Gemini 协议不在此次支持范围内。
 
 欢迎提 issue 和 PR，一起把 Claude 桌面版用得更顺手！

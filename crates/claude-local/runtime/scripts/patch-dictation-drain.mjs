@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { cacheMetadata, cleanupTemporaryFiles, readMeta, writeAsset } from "./dictation-cache.mjs";
 
 const here = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const assetUrl = "https://assets-proxy.anthropic.com/claude-ai/v2/assets/v1/c342ae4ef-ROR3Yba4.js";
@@ -27,20 +28,7 @@ function occurrences(text, value) {
 }
 
 export function patchDictationBundle(input) {
-  const source = Buffer.isBuffer(input) ? input.toString("utf8") : String(input);
-  validateTargetBundle(source);
-
-  const oldCount = occurrences(source, oldTimeout);
-  const previousCount = occurrences(source, previousMockTimeout);
-  const patchedCount = occurrences(source, mockTimeout);
-  if (oldCount === 1 && previousCount === 0 && patchedCount === 0) {
-    return Buffer.from(source.replace(oldTimeout, mockTimeout), "utf8");
-  }
-  if (oldCount === 0 && previousCount === 1 && patchedCount === 0) {
-    return Buffer.from(source.replace(previousMockTimeout, mockTimeout), "utf8");
-  }
-  if (oldCount === 0 && previousCount === 0 && patchedCount === 1) return Buffer.from(source, "utf8");
-  throw new Error("Cached dictation asset has an unexpected drain timeout");
+  return patchState(input).patched;
 }
 
 function validateTargetBundle(source) {
@@ -54,47 +42,18 @@ function validateTargetBundle(source) {
 
 function patchState(input) {
   const source = Buffer.isBuffer(input) ? input.toString("utf8") : String(input);
-  try {
-    validateTargetBundle(source);
-  } catch {
-    return null;
+  validateTargetBundle(source);
+  const versions = [oldTimeout, previousMockTimeout, mockTimeout];
+  if (versions.reduce((sum, token) => sum + occurrences(source, token), 0) !== 1) {
+    throw new Error("Cached dictation asset has an unexpected drain timeout");
   }
-  const oldCount = occurrences(source, oldTimeout);
-  const previousCount = occurrences(source, previousMockTimeout);
-  const patchedCount = occurrences(source, mockTimeout);
-  if (oldCount === 1 && previousCount === 0 && patchedCount === 0) {
-    const original = Buffer.from(source, "utf8");
-    return {
-      kind: "original",
-      body: original,
-      original,
-      patched: Buffer.from(source.replace(oldTimeout, mockTimeout), "utf8"),
-    };
-  }
-  if (oldCount === 0 && previousCount === 1 && patchedCount === 0) {
-    const original = Buffer.from(source.replace(previousMockTimeout, oldTimeout), "utf8");
-    try {
-      validateTargetBundle(original.toString("utf8"));
-    } catch {
-      return null;
-    }
-    return {
-      kind: "previous",
-      body: Buffer.from(source, "utf8"),
-      original,
-      patched: Buffer.from(source.replace(previousMockTimeout, mockTimeout), "utf8"),
-    };
-  }
-  if (oldCount === 0 && previousCount === 0 && patchedCount === 1) {
-    const original = Buffer.from(source.replace(mockTimeout, oldTimeout), "utf8");
-    try {
-      validateTargetBundle(original.toString("utf8"));
-    } catch {
-      return null;
-    }
-    return { kind: "patched", body: Buffer.from(source, "utf8"), original, patched: Buffer.from(source, "utf8") };
-  }
-  return null;
+  const token = versions.find((value) => source.includes(value));
+  return {
+    kind: token === oldTimeout ? "original" : token === previousMockTimeout ? "previous" : "patched",
+    body: Buffer.from(source),
+    original: Buffer.from(source.replace(token, oldTimeout)),
+    patched: Buffer.from(source.replace(token, mockTimeout)),
+  };
 }
 
 export function extractElectronCacheAsset(entry, expectedUrl = assetUrl) {
@@ -139,71 +98,6 @@ function cachePaths(cacheDir) {
     backupBodyPath: path.join(cacheDir, backupDirName, cacheName),
     backupMetaPath: path.join(cacheDir, backupDirName, `${cacheName}.json`),
   };
-}
-
-function readMeta(metaPath) {
-  try {
-    return JSON.parse(fs.readFileSync(metaPath, "utf8"));
-  } catch {
-    return null;
-  }
-}
-
-function validateMeta(meta) {
-  return meta?.status === 200
-    && meta.url === assetKey
-    && typeof meta.headers?.["content-type"] === "string"
-    && !meta.headers?.["content-encoding"];
-}
-
-function cacheMetadata(body) {
-  return {
-    status: 200,
-    headers: {
-      "content-type": "text/javascript; charset=utf-8",
-      "content-length": String(body.length),
-      "cache-control": "no-store",
-    },
-    url: assetKey,
-  };
-}
-
-function writeFileAtomic(filePath, data, mode = 0o600) {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
-  const temporary = `${filePath}.tmp-${process.pid}-${crypto.randomBytes(4).toString("hex")}`;
-  let descriptor;
-  try {
-    descriptor = fs.openSync(temporary, "wx", mode);
-    fs.writeFileSync(descriptor, data);
-    fs.fsyncSync(descriptor);
-    fs.closeSync(descriptor);
-    descriptor = undefined;
-    fs.renameSync(temporary, filePath);
-  } catch (error) {
-    if (descriptor !== undefined) {
-      try { fs.closeSync(descriptor); } catch {}
-    }
-    try { fs.unlinkSync(temporary); } catch {}
-    throw error;
-  }
-}
-
-function writeMetadata(filePath, metadata) {
-  writeFileAtomic(filePath, `${JSON.stringify(metadata)}\n`);
-}
-
-function cleanupTemporaryFiles(directory) {
-  let entries;
-  try {
-    entries = fs.readdirSync(directory, { withFileTypes: true });
-  } catch {
-    return;
-  }
-  for (const entry of entries) {
-    if (entry.isFile() && entry.name.includes(".tmp-")) {
-      try { fs.unlinkSync(path.join(directory, entry.name)); } catch {}
-    }
-  }
 }
 
 function locateElectronAsset(cacheDir, expectedUrl = assetUrl) {
@@ -279,43 +173,22 @@ async function downloadAsset(fetchAsset) {
   };
 }
 
-function readLocalAsset(paths) {
-  if (!fs.existsSync(paths.bodyPath)) return null;
-  let body;
+function readCachedAsset(bodyPath, metaPath, backup = false) {
+  let state;
   try {
-    body = fs.readFileSync(paths.bodyPath);
+    state = patchState(fs.readFileSync(bodyPath));
   } catch {
     return null;
   }
-  const state = patchState(body);
-  if (!state) return null;
-  const meta = readMeta(paths.metaPath);
-  if (!validateMeta(meta)) {
-    return { ...state, meta: cacheMetadata(state.original), metaValid: false };
-  }
-  return { ...state, meta, metaValid: true };
-}
-
-function readBackupAsset(paths) {
-  if (!fs.existsSync(paths.backupBodyPath)) return null;
-  let body;
-  try {
-    body = fs.readFileSync(paths.backupBodyPath);
-  } catch {
-    return null;
-  }
-  const state = patchState(body);
-  if (!state || state.kind !== "original") return null;
-  const meta = readMeta(paths.backupMetaPath);
-  if (!validateMeta(meta)) return { body, meta: cacheMetadata(body), metaValid: false };
-  return { body, meta, metaValid: true };
+  if (backup && state.kind !== "original") return null;
+  const meta = readMeta(metaPath, assetKey, state.body);
+  return { ...state, meta: meta ?? cacheMetadata(assetKey, state.original), metaValid: Boolean(meta) };
 }
 
 async function loadOriginalAsset({ electronCacheDir, fetchAsset }) {
   const cached = locateElectronAsset(electronCacheDir);
-  if (cached) return { body: cached, meta: cacheMetadata(cached) };
-  const downloaded = await downloadAsset(fetchAsset);
-  return { body: downloaded.body, meta: downloaded.meta };
+  const source = cached ? { body: cached, meta: cacheMetadata(assetKey, cached) } : await downloadAsset(fetchAsset);
+  return { ...patchState(source.body), meta: source.meta };
 }
 
 export async function applyPatch({
@@ -324,67 +197,24 @@ export async function applyPatch({
   fetchAsset = fetch,
 } = {}) {
   const paths = cachePaths(cacheDir);
-  const local = readLocalAsset(paths);
-  const backup = readBackupAsset(paths);
-
-  let status = "patched";
-  let originalBody;
-  let originalMeta;
-  if (local && backup) {
-    originalBody = backup.body;
-    originalMeta = backup.meta;
-    status = local.kind === "previous" ? "updated"
-      : local.kind === "patched" && local.body.equals(patchDictationBundle(originalBody)) ? "already-patched"
-      : "patched";
-  } else if (local) {
-    originalBody = local.original;
-    originalMeta = local.meta;
-    status = local.kind === "previous" ? "updated"
-      : local.kind === "patched" ? "already-patched"
-      : "patched";
-  } else if (backup) {
-    originalBody = backup.body;
-    originalMeta = backup.meta;
-  } else if (!fs.existsSync(paths.bodyPath) && !fs.existsSync(paths.metaPath)
-    && !fs.existsSync(paths.backupBodyPath) && !fs.existsSync(paths.backupMetaPath)) {
-    const source = await loadOriginalAsset({ electronCacheDir, fetchAsset });
-    originalBody = source.body;
-    originalMeta = source.meta;
-  } else {
-    // Existing cache files are incomplete or corrupt; discard them and fetch a clean copy.
-    const source = await loadOriginalAsset({ electronCacheDir, fetchAsset });
-    originalBody = source.body;
-    originalMeta = source.meta;
+  const local = readCachedAsset(paths.bodyPath, paths.metaPath);
+  const backup = readCachedAsset(paths.backupBodyPath, paths.backupMetaPath, true);
+  const { original, patched, meta } = backup ?? local ?? await loadOriginalAsset({ electronCacheDir, fetchAsset });
+  cleanupTemporaryFiles(paths.bodyPath);
+  cleanupTemporaryFiles(paths.backupBodyPath);
+  if (!backup?.metaValid) writeAsset(paths.backupBodyPath, paths.backupMetaPath, { body: original, meta });
+  if (!local?.metaValid || !local.body.equals(patched)) {
+    writeAsset(paths.bodyPath, paths.metaPath, { body: patched, meta });
   }
-
-  if (!validateMeta(originalMeta)) originalMeta = cacheMetadata(originalBody);
-  const patchedBody = patchDictationBundle(originalBody);
-  const backupIsCurrent = backup && backup.body.equals(originalBody) && backup.metaValid;
-  const cacheIsCurrent = local && local.body.equals(patchedBody) && local.metaValid;
-
-  cleanupTemporaryFiles(cacheDir);
-  cleanupTemporaryFiles(paths.backupDir);
-  if (!backupIsCurrent) {
-    writeFileAtomic(paths.backupBodyPath, originalBody);
-    writeMetadata(paths.backupMetaPath, originalMeta);
-  }
-  if (!cacheIsCurrent) {
-    writeFileAtomic(paths.bodyPath, patchedBody);
-    writeMetadata(paths.metaPath, originalMeta);
-  }
-  return status;
+  if (local?.kind === "previous") return "updated";
+  return local?.body.equals(patched) ? "already-patched" : "patched";
 }
 
 export function restorePatch({ cacheDir = path.join(here, ".cache") } = {}) {
   const paths = cachePaths(cacheDir);
-  const backup = readBackupAsset(paths);
+  const backup = readCachedAsset(paths.backupBodyPath, paths.backupMetaPath, true);
   if (!backup) throw new Error("No reversible dictation asset backup exists");
-  const state = patchState(backup.body);
-  if (!state || state.kind !== "original") {
-    throw new Error("Saved asset backup is not the expected unpatched version");
-  }
-  writeFileAtomic(paths.bodyPath, backup.body);
-  writeMetadata(paths.metaPath, backup.meta);
+  writeAsset(paths.bodyPath, paths.metaPath, backup);
   return "restored";
 }
 

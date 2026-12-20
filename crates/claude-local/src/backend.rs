@@ -91,7 +91,7 @@ pub struct TemplateVersion {
     pub built_at: Option<u64>,
 }
 
-// 网关只加载四个模块。原版完整模式包含这四项和下面的页面资源。
+// 纯网关与完整模式共用的模块和按需加载的 WebP 转换器。
 #[cfg(test)]
 mod asset_tests;
 
@@ -100,6 +100,8 @@ pub(crate) const GATEWAY_ASSETS: &[(&str, &[u8])] = &[
     ("runtime.mjs", include_bytes!("../runtime/runtime.mjs")),
     ("gateway.mjs", include_bytes!("../runtime/gateway.mjs")),
     ("responses.mjs", include_bytes!("../runtime/responses.mjs")),
+    ("webp.mjs", include_bytes!("../runtime/webp.mjs")),
+    ("webp-codec.wasm", include_bytes!("../runtime/webp-codec.wasm")),
 ];
 
 #[cfg(any(not(target_os = "linux"), test))]
@@ -171,6 +173,10 @@ const FULL_MODE_ONLY_ASSETS: &[(&str, &[u8])] = &[
     (
         "demo/index.html",
         include_bytes!("../runtime/demo/index.html"),
+    ),
+    (
+        "scripts/dictation-cache.mjs",
+        include_bytes!("../runtime/scripts/dictation-cache.mjs"),
     ),
     (
         "scripts/patch-dictation-start.mjs",
@@ -614,7 +620,7 @@ fn write_assets(
     Ok(())
 }
 
-/// Linux 3p 仅安装代理使用的 JS 模块，不展开录制模板、词表和内置扩展。
+/// Linux 3p 仅安装网关模块和图片转换器，不展开录制模板、词表和内置扩展。
 #[cfg(target_os = "linux")]
 fn install_gateway_assets(root: &Path) -> Result<()> {
     write_assets(root, GATEWAY_ASSETS.iter())
@@ -1308,9 +1314,11 @@ pub fn status_with_capabilities() -> Result<(ClaudeLocalStatus, crate::ClaudeLoc
         Err(error) => (Vec::new(), Vec::new(), None, Some(format!("{error:#}"))),
     };
     let mut warning_is_upstream = false;
-    let compatibility_warning = (config.enabled
+    let dictation_enabled = config.enabled
+        && !config.three_p_mode
         && config.voice_input
-        && crate::capabilities::FULL_MODE_PLATFORM)
+        && crate::capabilities::FULL_MODE_PLATFORM;
+    let compatibility_warning = dictation_enabled
         .then(|| {
             fs::read_to_string(root.join("compatibility-warning.txt"))
                 .ok()
@@ -1336,16 +1344,10 @@ pub fn status_with_capabilities() -> Result<(ClaudeLocalStatus, crate::ClaudeLoc
         && !platform.trusted
     {
         Some("首次使用需要准备并信任本地证书".into())
-    } else if config.enabled
-        && config.voice_input
-        && crate::capabilities::FULL_MODE_PLATFORM
-        && !platform.dictation_ready
-    {
+    } else if dictation_enabled && !platform.dictation_ready {
         Some("本地听写尚未就绪，请在语音设置中启用 SenseVoice 并准备模型".into())
-    } else if compatibility_warning.is_some() {
-        compatibility_warning
     } else {
-        None
+        compatibility_warning
     };
     let status = ClaudeLocalStatus {
         supported: platform.supported,
