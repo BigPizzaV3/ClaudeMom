@@ -173,6 +173,10 @@ const FULL_MODE_ONLY_ASSETS: &[(&str, &[u8])] = &[
         include_bytes!("../runtime/demo/index.html"),
     ),
     (
+        "scripts/dictation-cache.mjs",
+        include_bytes!("../runtime/scripts/dictation-cache.mjs"),
+    ),
+    (
         "scripts/patch-dictation-start.mjs",
         include_bytes!("../runtime/scripts/patch-dictation-start.mjs"),
     ),
@@ -1308,9 +1312,11 @@ pub fn status_with_capabilities() -> Result<(ClaudeLocalStatus, crate::ClaudeLoc
         Err(error) => (Vec::new(), Vec::new(), None, Some(format!("{error:#}"))),
     };
     let mut warning_is_upstream = false;
-    let compatibility_warning = (config.enabled
+    let dictation_enabled = config.enabled
+        && !config.three_p_mode
         && config.voice_input
-        && crate::capabilities::FULL_MODE_PLATFORM)
+        && crate::capabilities::FULL_MODE_PLATFORM;
+    let compatibility_warning = dictation_enabled
         .then(|| {
             fs::read_to_string(root.join("compatibility-warning.txt"))
                 .ok()
@@ -1336,16 +1342,10 @@ pub fn status_with_capabilities() -> Result<(ClaudeLocalStatus, crate::ClaudeLoc
         && !platform.trusted
     {
         Some("首次使用需要准备并信任本地证书".into())
-    } else if config.enabled
-        && config.voice_input
-        && crate::capabilities::FULL_MODE_PLATFORM
-        && !platform.dictation_ready
-    {
+    } else if dictation_enabled && !platform.dictation_ready {
         Some("本地听写尚未就绪，请在语音设置中启用 SenseVoice 并准备模型".into())
-    } else if compatibility_warning.is_some() {
-        compatibility_warning
     } else {
-        None
+        compatibility_warning
     };
     let status = ClaudeLocalStatus {
         supported: platform.supported,

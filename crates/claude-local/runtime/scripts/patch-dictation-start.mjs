@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { cacheMetadata, cleanupTemporaryFiles, readMeta, writeAsset } from "./dictation-cache.mjs";
 
 const here = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const assetRoot = "https://assets-proxy.anthropic.com/claude-ai/v2/assets/v1/";
@@ -206,70 +207,6 @@ function pathsFor(cacheDir, asset) {
   };
 }
 
-function validMeta(meta, key) {
-  return meta?.status === 200 && meta.url === key &&
-    typeof meta.headers?.["content-type"] === "string" && !meta.headers?.["content-encoding"];
-}
-
-function cacheMetaFor(key, body) {
-  return {
-    status: 200,
-    url: key,
-    headers: {
-      "content-type": "text/javascript; charset=utf-8",
-      "content-length": String(body.length),
-      "cache-control": "no-store",
-    },
-  };
-}
-
-function readMeta(metaPath) {
-  try {
-    return JSON.parse(fs.readFileSync(metaPath, "utf8"));
-  } catch {
-    return null;
-  }
-}
-
-function writeFileAtomic(filePath, data, mode = 0o600) {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
-  const temporary = `${filePath}.tmp-${process.pid}-${crypto.randomBytes(4).toString("hex")}`;
-  let descriptor;
-  try {
-    descriptor = fs.openSync(temporary, "wx", mode);
-    fs.writeFileSync(descriptor, data);
-    fs.fsyncSync(descriptor);
-    fs.closeSync(descriptor);
-    descriptor = undefined;
-    fs.renameSync(temporary, filePath);
-  } catch (error) {
-    if (descriptor !== undefined) {
-      try { fs.closeSync(descriptor); } catch {}
-    }
-    try { fs.unlinkSync(temporary); } catch {}
-    throw error;
-  }
-}
-
-function writeAsset(bodyPath, metaPath, { body, meta }) {
-  writeFileAtomic(bodyPath, body);
-  writeFileAtomic(metaPath, `${JSON.stringify(meta)}\n`);
-}
-
-function cleanupTemporaryFiles(directory) {
-  let entries;
-  try {
-    entries = fs.readdirSync(directory, { withFileTypes: true });
-  } catch {
-    return;
-  }
-  for (const entry of entries) {
-    if (entry.isFile() && entry.name.includes(".tmp-")) {
-      try { fs.unlinkSync(path.join(directory, entry.name)); } catch {}
-    }
-  }
-}
-
 const simpleCacheMagic = Buffer.from("305c72a71b6dfbfc", "hex");
 const simpleCacheEofMagic = Buffer.from("d8410d97456ffaf4", "hex");
 const simpleCacheHeaderBytes = 24;
@@ -303,9 +240,9 @@ function readElectronAsset(cacheDir, asset) {
   const matches = [];
   for (const entry of entries) {
     if (!entry.isFile() || !entry.name.endsWith("_0")) continue;
-    const bytes = fs.readFileSync(path.join(cacheDir, entry.name));
     let body;
     try {
+      const bytes = fs.readFileSync(path.join(cacheDir, entry.name));
       body = extractElectronStartupAsset(bytes, asset);
     } catch {
       // A partially written Electron cache entry can be ignored; fall back to
@@ -319,7 +256,7 @@ function readElectronAsset(cacheDir, asset) {
   if (!matches.length) return null;
   if (matches.some((body) => !body.equals(matches[0]))) throw new Error("Multiple different dictation startup assets are cached");
   const body = matches[0];
-  return { body, meta: cacheMetaFor(asset.url.replace(/^https:\/\//, ""), body) };
+  return { body, meta: cacheMetadata(asset.url.replace(/^https:\/\//, ""), body) };
 }
 
 function readCachedAsset(paths, asset, { backup }) {
@@ -345,15 +282,14 @@ function readCachedAsset(paths, asset, { backup }) {
   } catch {
     return null;
   }
-  const meta = readMeta(metaPath);
-  const metaValid = validMeta(meta, paths.key);
+  const meta = readMeta(metaPath, paths.key, body);
   return {
     body,
     patched: marked ? body : patched,
     original,
     isPatched: marked,
-    meta: metaValid ? meta : cacheMetaFor(paths.key, marked ? original : body),
-    metaValid,
+    meta: meta ?? cacheMetadata(paths.key, original),
+    metaValid: Boolean(meta),
   };
 }
 
@@ -418,48 +354,18 @@ export async function applyStartupPatches({
     const paths = pathsFor(cacheDir, asset);
     const current = readCachedAsset(paths, asset, { backup: false });
     const backup = readCachedAsset(paths, asset, { backup: true });
-    let original;
-    let originalMeta;
-    let patched;
-
-    if (backup) {
-      original = backup.body;
-      originalMeta = backup.meta;
-      patched = asset.patch(original);
-    } else if (current && !current.isPatched) {
-      original = current.body;
-      originalMeta = current.meta;
-      patched = current.patched;
-    } else if (current && current.isPatched) {
-      // Patched cache body is valid but its reversible backup is missing;
-      // reverse the patch locally so restore works again without the network.
-      original = current.original;
-      originalMeta = current.meta;
-      patched = current.body;
-    } else {
-      const source = await sourceAsset({ electronCacheDir, fetchAsset, asset });
-      original = source.body;
-      originalMeta = source.meta;
-      patched = asset.patch(original);
-    }
-
-    return { asset, paths, original, originalMeta, patched, current, backup };
+    const source = backup ?? current ?? await sourceAsset({ electronCacheDir, fetchAsset, asset });
+    // A valid patched local body can be reversed offline if the backup is missing.
+    const original = source.original ?? source.body;
+    const patched = source.patched ?? asset.patch(original);
+    return { asset, paths, original, meta: source.meta, patched, current, backup };
   }));
 
-  for (const { paths, original, originalMeta, patched, current, backup } of prepared) {
-    cleanupTemporaryFiles(path.dirname(paths.body));
-    cleanupTemporaryFiles(paths.backupDir);
-    if (original && (!backup || !backup.body.equals(original) || !backup.metaValid)) {
-      writeAsset(paths.backupBody, paths.backupMeta, {
-        body: original,
-        meta: validMeta(originalMeta, paths.key) ? originalMeta : cacheMetaFor(paths.key, original),
-      });
-    }
-    const currentValid = current && current.body.equals(patched) && current.metaValid;
-    if (!currentValid) {
-      const meta = original && validMeta(originalMeta, paths.key)
-        ? originalMeta
-        : cacheMetaFor(paths.key, original ?? patched);
+  for (const { paths, original, meta, patched, current, backup } of prepared) {
+    cleanupTemporaryFiles(paths.body);
+    cleanupTemporaryFiles(paths.backupBody);
+    if (!backup?.metaValid) writeAsset(paths.backupBody, paths.backupMeta, { body: original, meta });
+    if (!current?.metaValid || !current.body.equals(patched)) {
       writeAsset(paths.body, paths.meta, { body: patched, meta });
     }
   }

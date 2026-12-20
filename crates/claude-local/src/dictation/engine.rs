@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
 
 use futures_util::StreamExt;
 use serde_json::{Value, json};
@@ -25,7 +25,7 @@ static LOCAL_DOWNLOAD_STATE: LazyLock<Mutex<Value>> =
 struct AssetStamp {
     path: PathBuf,
     len: u64,
-    modified: Option<(u64, u32)>,
+    modified: Option<SystemTime>,
 }
 
 #[derive(Clone)]
@@ -53,15 +53,10 @@ fn asset_stamp(path: &Path, asset: &LocalAsset) -> Option<AssetStamp> {
     if !meta.is_file() || meta.len() != asset.bytes {
         return None;
     }
-    let modified = meta
-        .modified()
-        .ok()
-        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-        .map(|duration| (duration.as_secs(), duration.subsec_nanos()));
     Some(AssetStamp {
         path: path.to_path_buf(),
         len: meta.len(),
-        modified,
+        modified: meta.modified().ok(),
     })
 }
 
@@ -78,25 +73,20 @@ pub fn model_ready() -> bool {
         };
         stamps.push(stamp);
     }
+    let mut cache = MODEL_VERIFICATION
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if let Some(snapshot) = cache.as_ref()
+        && snapshot.stamps == stamps
+        && stamps.iter().all(|stamp| stamp.modified.is_some())
     {
-        let cache = MODEL_VERIFICATION
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        if let Some(snapshot) = cache.as_ref()
-            && snapshot.stamps == stamps
-        {
-            return snapshot.ready;
-        }
+        return snapshot.ready;
     }
     let ready = assets_ready(&root, &SENSEVOICE_ASSETS);
-    *MODEL_VERIFICATION
-        .lock()
-        .unwrap_or_else(|error| error.into_inner()) = Some(VerificationSnapshot {
-        stamps,
-        ready,
-    });
+    *cache = Some(VerificationSnapshot { stamps, ready });
     ready
 }
+
 #[derive(Clone, Copy)]
 struct LocalAsset {
     name: &'static str,
@@ -131,7 +121,7 @@ fn local_asset_verified(path: &std::path::Path, asset: &LocalAsset) -> bool {
         return false;
     };
     let mut digest = Sha256::new();
-    let mut buffer = [0u8; 1024 * 1024];
+    let mut buffer = vec![0u8; 64 * 1024];
     loop {
         match std::io::Read::read(&mut file, &mut buffer) {
             Ok(0) => break,
@@ -157,10 +147,21 @@ fn cleanup_partial_assets(root: &Path) {
         let Some(name) = name.to_str() else {
             continue;
         };
+        // 目录也可能有其他程序正在下载的模型。只回收符合命名规则且远超下载超时的文件。
         let is_partial = SENSEVOICE_ASSETS.iter().any(|asset| {
-            name.starts_with(&format!("{}.", asset.name)) && name.ends_with(".part")
+            name.strip_prefix(asset.name)
+                .and_then(|s| s.strip_prefix('.'))
+                .and_then(|s| s.strip_suffix(".part"))
+                .is_some_and(|id| id.len() == 36 && uuid::Uuid::parse_str(id).is_ok())
         });
-        if is_partial {
+        if is_partial
+            && let Ok(meta) = entry.metadata()
+            && meta.is_file()
+            && let Ok(modified) = meta.modified()
+            && modified
+                .elapsed()
+                .is_ok_and(|age| age > Duration::from_secs(24 * 3600))
+        {
             let _ = std::fs::remove_file(entry.path());
         }
     }
@@ -207,7 +208,6 @@ impl DownloadTaskGuard {
     fn finish(mut self, state: Value) {
         self.finished = true;
         publish_local_download(state);
-        LOCAL_DOWNLOAD_ACTIVE.store(false, Ordering::SeqCst);
     }
 }
 
@@ -225,16 +225,16 @@ impl Drop for DownloadTaskGuard {
 
 /// 配置页只读取缓存与任务状态，不触发下载。
 pub fn model_status() -> Value {
-    let mut state = LOCAL_DOWNLOAD_STATE
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .clone();
-    if state["phase"] == "downloading" && !LOCAL_DOWNLOAD_ACTIVE.load(Ordering::SeqCst) {
-        state = json!({
-            "phase": "failed",
-            "message": "模型下载已中断，请重试"
-        });
-    }
+    let mut state = {
+        let state = LOCAL_DOWNLOAD_STATE
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if state["phase"] == "downloading" && !LOCAL_DOWNLOAD_ACTIVE.load(Ordering::SeqCst) {
+            json!({ "phase": "failed", "message": "模型下载已中断，请重试" })
+        } else {
+            state.clone()
+        }
+    };
     state["modelReady"] = json!(model_ready());
     state["totalBytes"] = json!(SENSEVOICE_MODEL_BYTES + SENSEVOICE_TOKENS_BYTES);
     state
@@ -324,14 +324,7 @@ async fn download_local_asset(
     if verified {
         return Ok(destination);
     }
-    // A same-sized but corrupt leftover must not be mistaken for a ready model;
-    // remove it before fetching a clean copy.
-    let _ = tokio::fs::remove_file(&destination).await;
-    let mut partial = PartialDownload::new(root.join(format!(
-        "{}.{}.part",
-        asset.name,
-        uuid::Uuid::new_v4()
-    )));
+    // 校验新文件后再原子替换，避免删除另一进程刚发布的有效模型。
     let mirror_url = asset
         .url
         .replacen("https://huggingface.co", "https://hf-mirror.com", 1);
@@ -355,10 +348,12 @@ async fn download_local_asset(
                 continue;
             }
         };
-        let mut file = match tokio::fs::File::create(partial.path()).await {
+        let path = root.join(format!("{}.{}.part", asset.name, uuid::Uuid::new_v4()));
+        let mut file = match tokio::fs::File::create_new(&path).await {
             Ok(file) => file,
             Err(_) => return Err(EngineError::new(500, "无法写入本地语音模型缓存")),
         };
+        let mut partial = PartialDownload::new(path);
         let mut digest = Sha256::new();
         let mut bytes = 0u64;
         let mut stream = response.bytes_stream();
@@ -403,13 +398,18 @@ async fn download_local_asset(
         }
         drop(file);
         if failed.is_none() {
-            if tokio::fs::rename(partial.path(), &destination).await.is_ok() {
+            if tokio::fs::rename(partial.path(), &destination)
+                .await
+                .is_ok()
+            {
                 partial.disarm();
+                *MODEL_VERIFICATION
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner()) = None;
                 return Ok(destination);
             }
             failed = Some("无法发布模型缓存文件".to_string());
         }
-        let _ = tokio::fs::remove_file(partial.path()).await;
         last_error = failed;
     }
     Err(EngineError::new(
@@ -699,7 +699,10 @@ mod tests {
         std::fs::write(&path, b"valid").unwrap();
         assert!(!assets_ready(dir.path(), &[asset]));
         std::fs::write(&path, b"valid tokenz").unwrap();
-        assert!(!assets_ready(dir.path(), &[asset]), "相同大小但内容损坏也不能算就绪");
+        assert!(
+            !assets_ready(dir.path(), &[asset]),
+            "相同大小但内容损坏也不能算就绪"
+        );
         std::fs::write(&path, data).unwrap();
         assert!(assets_ready(dir.path(), &[asset]));
     }
@@ -708,15 +711,25 @@ mod tests {
     fn cleanup_partial_assets_removes_stale_parts_only() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        std::fs::write(root.join("tokens.txt"), b"final").unwrap();
-        std::fs::write(root.join("tokens.txt.abc.part"), b"partial").unwrap();
-        std::fs::write(root.join("model.int8.onnx.def.part"), b"partial").unwrap();
-        std::fs::write(root.join("other.part"), b"unrelated").unwrap();
+        let recent = root.join(format!("tokens.txt.{}.part", uuid::Uuid::new_v4()));
+        std::fs::write(&recent, b"another app is downloading this file").unwrap();
+        let old = [
+            root.join("tokens.txt"),
+            root.join("tokens.txt.abc.part"),
+            root.join("other.part"),
+            root.join(format!("tokens.txt.{}.part", uuid::Uuid::new_v4())),
+            root.join(format!("model.int8.onnx.{}.part", uuid::Uuid::new_v4())),
+        ];
+        for path in &old {
+            std::fs::File::create(path)
+                .unwrap()
+                .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000))
+                .unwrap();
+        }
         cleanup_partial_assets(root);
-        assert!(root.join("tokens.txt").is_file());
-        assert!(root.join("other.part").is_file());
-        assert!(!root.join("tokens.txt.abc.part").exists());
-        assert!(!root.join("model.int8.onnx.def.part").exists());
+        assert!(recent.is_file());
+        assert!(old[..3].iter().all(|path| path.is_file()));
+        assert!(old[3..].iter().all(|path| !path.exists()));
     }
 
     #[test]
@@ -729,10 +742,17 @@ mod tests {
             assert!(partial_path.is_file());
             let _ = partial.path();
         }
-        assert!(!partial_path.exists(), "dropping a cancelled download removes its partial file");
+        assert!(
+            !partial_path.exists(),
+            "dropping a cancelled download removes its partial file"
+        );
 
         publish_local_download(json!({ "phase": "downloading", "completedBytes": 1 }));
-        assert_eq!(model_status()["phase"], "failed", "stale downloading state without an active task is recovered");
+        assert_eq!(
+            model_status()["phase"],
+            "failed",
+            "stale downloading state without an active task is recovered"
+        );
         let task = DownloadTaskGuard::start();
         publish_local_download(json!({ "phase": "downloading", "completedBytes": 1 }));
         assert_eq!(model_status()["phase"], "downloading");

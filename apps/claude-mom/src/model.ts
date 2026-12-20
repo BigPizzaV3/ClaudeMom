@@ -468,24 +468,19 @@ export function showStatusWarning(status: ClaudeStatus | null, steps: ReadonlyAr
     !(status.warningIsUpstream && steps.some((step) => step.id === "upstream"));
 }
 
+function dictationEnabled(status: ClaudeStatus | null): status is ClaudeStatus {
+  return Boolean(status && status.config.enabled && status.config.voiceInput &&
+    !status.config.threePMode && showVoiceSettings(status));
+}
+
 /** 听写兼容资源准备失败/下载中断时，界面应重新提供「重新准备」入口。 */
 export function canRepairDictation(status: ClaudeStatus | null): boolean {
-  return Boolean(
-    status &&
-    status.config.voiceInput &&
-    status.capabilities?.supportsDictation !== false &&
-    status.dictationCompatReady === false,
-  );
+  return dictationEnabled(status) && status.dictationCompatReady === false;
 }
 
 /** 模型缺失且开关已打开时，提示去语音设置里下载/重试。 */
 export function needsDictationDownload(status: ClaudeStatus | null): boolean {
-  return Boolean(
-    status &&
-    status.config.voiceInput &&
-    status.capabilities?.supportsDictation !== false &&
-    !status.dictationReady,
-  );
+  return dictationEnabled(status) && !status.dictationReady;
 }
 
 /** 启动前还差什么：按顺序列出，界面逐条给按钮。 */

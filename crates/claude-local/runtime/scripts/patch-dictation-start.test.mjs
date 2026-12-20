@@ -389,6 +389,7 @@ test("missing Electron cache assets download, validate, patch, and retain revers
       const { bodyPath, backupPath, meta } = pathsForTest(cacheDir, asset);
       assert.equal(meta.contentType, "text/javascript; charset=utf-8");
       const body = fs.readFileSync(bodyPath);
+      assert.equal(JSON.parse(fs.readFileSync(`${bodyPath}.json`)).headers["content-length"], String(body.length));
       assert.equal(body.includes(Buffer.from("codex-local-dictation-start-v1")), true);
       assert.deepEqual(fs.readFileSync(backupPath), Buffer.from(fixtures[index]));
       assert.equal(isPatchedStartupAsset(asset.pathname, body), true);
@@ -468,10 +469,19 @@ test("incomplete, corrupt, and backup-less startup caches recover without blocki
     assert.equal(fs.existsSync(paths[0].backupPath), true, "offline recovery rebuilds the reversible backup");
     assert.equal(restoreStartupPatches({ cacheDir }), "restored");
 
-    // No atomic-write temp files survive.
+    // The same cache may contain active writes from another process.
     for (const directory of [cacheDir, path.join(cacheDir, ".dictation-start-backup")]) {
       if (!fs.existsSync(directory)) continue;
       assert.equal(fs.readdirSync(directory).some((name) => name.includes(".tmp-")), false);
+      const stale = path.join(directory, `${path.basename(paths[1].bodyPath)}.json.tmp-1234-abcdef12`);
+      const unrelated = path.join(directory, "unrelated.tmp-1234-abcdef12");
+      const recent = path.join(directory, `${path.basename(paths[0].bodyPath)}.tmp-1234-abcdef12`);
+      for (const file of [stale, unrelated, recent]) fs.writeFileSync(file, "test");
+      for (const file of [stale, unrelated]) fs.utimesSync(file, 1, 1);
+      await applyStartupPatches({ cacheDir, electronCacheDir });
+      assert.equal(fs.existsSync(stale), false);
+      assert.equal(fs.existsSync(recent), true);
+      assert.equal(fs.existsSync(unrelated), true);
     }
   } finally {
     removeFixtureTree(root);

@@ -239,6 +239,8 @@ export function ClaudeMomApp() {
       if (typeof result.supported === "boolean") setStatus(result);
       if (action === "launch" && !isOk(result)) {
         setNotice({ text: result.message, tone: "error", launchFailed: true });
+      } else if (action === "prepare" && isOk(result) && canRepairDictation(result)) {
+        say("听写兼容资源仍未就绪，请检查网络后重新准备。", "error");
       } else {
         say(result.message, isOk(result) ? "ok" : "error");
       }
