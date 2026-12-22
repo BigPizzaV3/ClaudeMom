@@ -700,18 +700,47 @@ fn hidden_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
     command
 }
 
+/// 由探测输出决定最终的 Node 路径：Windows 上 nvm-windows / scoop 等 PATH 里的 `node.exe`
+/// 是转发器，会再起一个真实 node 子进程导致 `child.id()` 与 `ready.json` 的 `pid` 不一致。
+/// 探测输出的 `process.execPath` 是合法 UTF-8、绝对路径且文件存在时改用它，否则退回原候选。
+#[cfg(any(windows, test))]
+fn resolve_probed_node(candidate: PathBuf, stdout: &[u8]) -> PathBuf {
+    let Ok(text) = std::str::from_utf8(stdout) else {
+        return candidate;
+    };
+    let trimmed = text.trim_end_matches(['\r', '\n']);
+    if trimmed.is_empty() {
+        return candidate;
+    }
+    let resolved = PathBuf::from(trimmed);
+    if resolved.is_absolute() && resolved.is_file() {
+        resolved
+    } else {
+        candidate
+    }
+}
+
 /// 第一个能跑本地服务的 Node（要有全局 `fetch` 和 `WebSocket`，即 Node 22+）。
 /// 逐个检查：系统里装的 Node 太旧时，退回下一个候选，而不是直接报「找不到 Node」。
+/// Windows 上把转发器解析为 `process.execPath`，macOS / Linux 保持原候选不变。
 fn node_runtime() -> Option<PathBuf> {
-    crate::node::node_candidates().into_iter().find(|node| {
-        probe(
-            hidden_command(node).args([
+    crate::node::node_candidates().into_iter().find_map(|node| {
+        let (success, stdout) = probe(
+            hidden_command(&node).args([
                 "-e",
-                "process.exit(typeof fetch==='function'&&typeof WebSocket==='function'?0:1)",
+                "if(typeof fetch==='function'&&typeof WebSocket==='function'){process.stdout.write(process.execPath)}else{process.exitCode=1}",
             ]),
             PROBE_TIMEOUT,
         )
-        .is_ok_and(|(success, _)| success)
+        .ok()?;
+        if !success {
+            return None;
+        }
+        #[cfg(windows)]
+        let node = resolve_probed_node(node, &stdout);
+        #[cfg(not(windows))]
+        let _ = stdout;
+        Some(node)
     })
 }
 
@@ -3939,5 +3968,70 @@ RGvMS5OzZFvnFlekIHE6c+6QK9QtWD7P+PkIpRa1D01cb9SwsRHqGfs7o2UbaZxs\n\
             }];
             assert!(sync_quick_write_preference(&link_sets, true).is_err());
         }
+    }
+
+    #[test]
+    fn resolve_probed_node_uses_real_exec_path_and_falls_back_on_invalid_output() {
+        let temp = tempfile::tempdir().unwrap();
+        let candidate = temp.path().join("shim-node");
+        let real_node = temp.path().join("real-node");
+        fs::write(&real_node, b"node").unwrap();
+
+        // 正常替换（无换行、LF、CRLF）。
+        let real_str = real_node.to_str().unwrap();
+        assert_eq!(
+            resolve_probed_node(candidate.clone(), real_str.as_bytes()),
+            real_node
+        );
+        assert_eq!(
+            resolve_probed_node(candidate.clone(), format!("{real_str}\n").as_bytes()),
+            real_node
+        );
+        assert_eq!(
+            resolve_probed_node(candidate.clone(), format!("{real_str}\r\n").as_bytes()),
+            real_node
+        );
+
+        // 含空格和中文的路径按 UTF-8 正常解析并替换。
+        let unicode_dir = temp.path().join("Program Files").join("测试 目录");
+        fs::create_dir_all(&unicode_dir).unwrap();
+        let unicode_node = unicode_dir.join("node.exe");
+        fs::write(&unicode_node, b"node").unwrap();
+        assert_eq!(
+            resolve_probed_node(
+                candidate.clone(),
+                format!("{}\r\n", unicode_node.to_str().unwrap()).as_bytes(),
+            ),
+            unicode_node
+        );
+
+        // 空输出或仅有换行：退回原候选。
+        assert_eq!(resolve_probed_node(candidate.clone(), b""), candidate);
+        assert_eq!(resolve_probed_node(candidate.clone(), b"\r\n"), candidate);
+
+        // 相对路径（即使相对当前目录真实存在）：退回原候选。
+        assert_eq!(
+            resolve_probed_node(candidate.clone(), b"bin/node.exe\n"),
+            candidate
+        );
+        assert_eq!(
+            resolve_probed_node(candidate.clone(), b"Cargo.toml\n"),
+            candidate
+        );
+
+        // 绝对路径但文件不存在、指向目录、或非 UTF-8：退回原候选。
+        let missing = temp.path().join("missing-node");
+        assert_eq!(
+            resolve_probed_node(candidate.clone(), missing.to_str().unwrap().as_bytes()),
+            candidate
+        );
+        assert_eq!(
+            resolve_probed_node(candidate.clone(), unicode_dir.to_str().unwrap().as_bytes()),
+            candidate
+        );
+        assert_eq!(
+            resolve_probed_node(candidate.clone(), &[0xff, 0xfe]),
+            candidate
+        );
     }
 }
