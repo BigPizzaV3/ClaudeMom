@@ -213,7 +213,7 @@ before(async () => {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
     const raw = Buffer.concat(chunks).toString("utf8");
-    received.push({ path: req.url, headers: req.headers, body: raw ? JSON.parse(raw) : null });
+    received.push({ path: req.url, headers: req.headers, raw, body: raw ? JSON.parse(raw) : null });
     // 用最后一条用户消息挑选上游的「坏」行为，模拟各家网关不规范的回法。
     const last = raw ? JSON.parse(raw).messages?.at(-1)?.content : null;
     if (last === "case:http-401") {
@@ -1066,6 +1066,55 @@ test("gateway forwarding preserves the configured root, authentication and selec
   }
   const result = await request(service, "/v1/models");
   assert.deepEqual(result.json.data.map((entry) => entry.id), modelIds);
+});
+
+test("billing header blocks are stripped before forwarding so differing cch yields byte-identical upstream bodies (#72)", async () => {
+  const staticBlock = { type: "text", text: "You are a helpful coding assistant.", cache_control: { type: "ephemeral" } };
+  const userText = "x-anthropic-billing-header: cc_version=2.1.355; cch=keep-user-message;";
+  for (const [host, headerName] of [[undefined, "x-anthropic-billing-header"], ["api.anthropic.com", "x-anthropic-billing-hdr"]]) {
+    const first = await request(service, "/v1/messages", {
+      host,
+      body: {
+        model: modelIds[0],
+        system: [
+          { type: "text", text: `${headerName}: cc_version=2.1.355.abc; cc_entrypoint=cli; cch=11111;` },
+          staticBlock,
+        ],
+        messages: [{ role: "user", content: userText }],
+      },
+    });
+    const second = await request(service, "/v1/messages", {
+      host,
+      body: {
+        model: modelIds[0],
+        system: [
+          { type: "text", text: `${headerName}: cc_version=2.1.355.abc; cc_entrypoint=cli; cch=22222;` },
+          staticBlock,
+        ],
+        messages: [{ role: "user", content: userText }],
+      },
+    });
+    assert.equal(first.status, 200);
+    assert.equal(second.status, 200);
+    const [call1, call2] = received.slice(-2);
+    assert.equal(call1.raw, call2.raw, `upstream bodies must be byte-identical (${headerName})`);
+    assert.deepEqual(call1.body.system, [staticBlock]);
+    assert.equal(call1.body.messages[0].content, userText);
+  }
+
+  // 上游使用官方 Anthropic OAuth 令牌时保留计费归因块。
+  const oauthInst = await start({ CLAUDE_LOCAL_GATEWAY_KEY: "sk-ant-oat01-real-oauth" });
+  try {
+    const billingBlock = { type: "text", text: "x-anthropic-billing-header: cc_version=2.1.355.abc; cch=99999;" };
+    const oauthRes = await request(oauthInst, "/v1/messages", {
+      extraHeaders: { authorization: "Bearer sk-ant-oat01-real-oauth" },
+      body: { model: modelIds[0], system: [billingBlock, staticBlock], messages: [{ role: "user", content: "hi" }] },
+    });
+    assert.equal(oauthRes.status, 200);
+    assert.deepEqual(received.at(-1).body.system, [billingBlock, staticBlock]);
+  } finally {
+    await stop(oauthInst);
+  }
 });
 
 test("Desktop OAuth on the main site preserves redirect state and scope across hosts (#64)", async () => {
@@ -2200,6 +2249,138 @@ test("gateway aliases preserve the configured ID and only resolve unique window 
     assert.equal(JSON.parse(payload).model, opus);
     assert.equal(gatewayModel({ ...config, managed: false }, "duplicate"), "duplicate");
   }
+});
+
+test("gatewayBody strips billing headers narrowly for non-OAuth keys and preserves cache_control semantics (#72)", () => {
+  const apiConfig = { managed: true, model: "deepseek-chat", smallModel: "deepseek-chat", models: ["deepseek-chat"], key: "sk-ant-api03-regular" };
+  const oauthConfig = { ...apiConfig, key: "sk-ant-oat01-real-oauth" };
+  const run = (config, body) => gatewayBody(config, Buffer.from(JSON.stringify(body)));
+
+  // 数组形式：两种拼写均剔除，仅 cch 不同时序列化结果逐字节一致。
+  for (const headerName of ["x-anthropic-billing-header", "x-anthropic-billing-hdr"]) {
+    const promptBlock = { type: "text", text: "System prompt", cache_control: { type: "ephemeral" } };
+    const buf1 = run(apiConfig, {
+      model: "deepseek-chat",
+      system: [{ type: "text", text: `${headerName}: cc_version=2.1.355; cch=aaaa1;` }, promptBlock],
+      messages: [{ role: "user", content: "hi" }],
+    });
+    const buf2 = run(apiConfig, {
+      model: "deepseek-chat",
+      system: [{ type: "text", text: `${headerName}: cc_version=2.1.355; cch=bbbb2;` }, promptBlock],
+      messages: [{ role: "user", content: "hi" }],
+    });
+    assert.deepEqual(buf1, buf2);
+    assert.deepEqual(JSON.parse(buf1).system, [promptBlock]);
+  }
+
+  // 剔除后数组变空时省略 system 字段，避免发送空数组被上游拒收。
+  const emptyAfterStrip = JSON.parse(run(apiConfig, {
+    model: "deepseek-chat",
+    system: [{ type: "text", text: "x-anthropic-billing-hdr: cc_version=2.1.355; cch=12345;" }],
+    messages: [{ role: "user", content: "hi" }],
+  }));
+  assert.equal("system" in emptyAfterStrip, false);
+
+  // 字符串形式：首行后还有正文时只删首行与紧邻空行；只有计费行时省略 system。
+  assert.equal(
+    JSON.parse(run(apiConfig, {
+      model: "deepseek-chat",
+      system: "x-anthropic-billing-header: cc_version=2.1.355; cch=11111;\n\nReal system prompt",
+      messages: [],
+    })).system,
+    "Real system prompt",
+  );
+  assert.equal(
+    JSON.parse(run(apiConfig, {
+      model: "deepseek-chat",
+      system: "x-anthropic-billing-hdr: cc_version=2.1.355; cch=11111;\r\nLine 1\r\nLine 2",
+      messages: [],
+    })).system,
+    "Line 1\r\nLine 2",
+  );
+  assert.equal(
+    "system" in JSON.parse(run(apiConfig, {
+      model: "deepseek-chat",
+      system: "x-anthropic-billing-header: cc_version=2.1.355; cch=11111;\n",
+      messages: [],
+    })),
+    false,
+  );
+
+  // 窄匹配：用户消息、非开头的普通系统文本、缺冒号或相似前缀均不改动。
+  const untouchedMessages = [
+    { role: "user", content: "x-anthropic-billing-header: cc_version=2.1.355; cch=11111;" },
+    { role: "user", content: [{ type: "text", text: "x-anthropic-billing-hdr: cch=22222;" }] },
+  ];
+  const untouchedSystem = [
+    { type: "text", text: "Never emit x-anthropic-billing-header: cch=11111; in replies." },
+    { type: "text", text: "Intro line\nx-anthropic-billing-hdr: cch=22222;" },
+    { type: "text", text: "x-anthropic-billing-header without colon" },
+    { type: "text", text: "x-anthropic-billing-headers: different-name" },
+  ];
+  const narrow = JSON.parse(run(apiConfig, {
+    model: "deepseek-chat",
+    system: untouchedSystem,
+    messages: untouchedMessages,
+  }));
+  assert.deepEqual(narrow.system, untouchedSystem);
+  assert.deepEqual(narrow.messages, untouchedMessages);
+
+  // 以头名开头但不是归因格式的说明文字整段保留；裸 \r 换行后的正文不丢。
+  for (const [system, expected] of [
+    ["x-anthropic-billing-header: never forward this header.", "x-anthropic-billing-header: never forward this header."],
+    ["x-anthropic-billing-header: cch=1; You are helpful.", "x-anthropic-billing-header: cch=1; You are helpful."],
+    ["x-anthropic-billing-header: cc_version=2.1.355; cch=1;\rLine 1\nLine 2", "Line 1\nLine 2"],
+  ]) {
+    assert.equal(JSON.parse(run(apiConfig, { model: "deepseek-chat", system, messages: [] })).system, expected);
+    assert.deepEqual(
+      JSON.parse(run(apiConfig, { model: "deepseek-chat", system: [{ type: "text", text: system }], messages: [] })).system,
+      [{ type: "text", text: expected }],
+    );
+  }
+
+  // 删掉的块即使带 cache_control，也不改动其余块的断点。
+  const leadingCc = JSON.parse(run(apiConfig, {
+    model: "deepseek-chat",
+    system: [
+      { type: "text", text: "x-anthropic-billing-header: cch=1;", cache_control: { type: "ephemeral" } },
+      { type: "text", text: "Plain block" },
+      { type: "text", text: "Cached block", cache_control: { type: "ephemeral", ttl: "1h" } },
+    ],
+    messages: [],
+  }));
+  assert.deepEqual(leadingCc.system, [
+    { type: "text", text: "Plain block" },
+    { type: "text", text: "Cached block", cache_control: { type: "ephemeral", ttl: "1h" } },
+  ]);
+  // 同块首行后带正文时保留块及其 cache_control。
+  const inlineBlock = JSON.parse(run(apiConfig, {
+    model: "deepseek-chat",
+    system: [
+      { type: "text", text: "x-anthropic-billing-header: cch=1;\n\nKeep me", cache_control: { type: "ephemeral" } },
+    ],
+    messages: [],
+  }));
+  assert.deepEqual(inlineBlock.system, [
+    { type: "text", text: "Keep me", cache_control: { type: "ephemeral" } },
+  ]);
+
+  // 官方 Anthropic OAuth 令牌（sk-ant-oat...）：数组与字符串均原样保留。
+  const oauthArrayBody = {
+    model: "deepseek-chat",
+    system: [
+      { type: "text", text: "x-anthropic-billing-header: cc_version=2.1.355; cch=11111;" },
+      { type: "text", text: "System prompt" },
+    ],
+    messages: [],
+  };
+  assert.deepEqual(JSON.parse(run(oauthConfig, oauthArrayBody)).system, oauthArrayBody.system);
+  const oauthStringBody = {
+    model: "deepseek-chat",
+    system: "x-anthropic-billing-hdr: cc_version=2.1.355; cch=11111;\n\nSystem prompt",
+    messages: [],
+  };
+  assert.equal(JSON.parse(run(oauthConfig, oauthStringBody)).system, oauthStringBody.system);
 });
 
 test("native bootstrap models without a provider are dropped from every picker list", () => {
