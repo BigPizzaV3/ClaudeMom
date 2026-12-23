@@ -2862,13 +2862,163 @@ test("managed desktop features unlock Quick Write, Watch Record, Simulator, Arti
       assert.equal(f[id].value, true, `artifactApps flag ${id} should be on`);
     }
     // Built-in browser & Cowork browser
-    for (const id of ["17519066", "82412199", "519660009", "1310399734", "3990395613"]) {
-      assert.equal(f[id].value, true, `builtinBrowser flag ${id} should be on`);
+    for (const id of [
+      "17519066", "82412199", "519660009", "1310399734", "1856403889",
+      "3990395613", "3424452980", "1951152674", "373905672", "545063559",
+    ]) {
+      assert.equal(f[id]?.value, true, `builtinBrowser flag ${id} should be on`);
     }
     // Side sessions
     assert.equal(f["2371478310"].value, true);
     assert.equal(f["134538538"].value, true);
   } finally {
     await stop(inst);
+  }
+});
+
+test("builtinBrowser unlocks web flag, cowork_settings, site blocklist check, disables claude-in-chrome, and proxies plain HTTP (#71)", async () => {
+  const upstreamSeen = [];
+  const upstreamProxy = http.createServer((req, res) => {
+    upstreamSeen.push({ method: req.method, url: req.url, host: req.headers.host, hop: req.headers["x-hop"] });
+    if (req.url === "http://example.test/broken") {
+      res.writeHead(200, { "content-type": "text/plain", "content-length": 100 });
+      res.write("partial");
+      return setTimeout(() => res.destroy(), 50);
+    }
+    res.writeHead(200, { "content-type": "text/plain; charset=utf-8" });
+    res.end("plain-http-proxied");
+  });
+  upstreamProxy.listen(0, "127.0.0.1");
+  await once(upstreamProxy, "listening");
+
+  // 官方匿名安全检查接口的替身：记录请求，按网址给出不同结果。
+  const siteChecks = [];
+  const siteCheck = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const { url: address, ...levels } = JSON.parse(Buffer.concat(chunks));
+    siteChecks.push({ path: req.url, authorization: req.headers.authorization, cookie: req.headers.cookie, address, levels });
+    if (address.includes("down.test")) return res.writeHead(503).end("{}");
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify(address.includes("odd.test") ? {} : { category: address.includes("blocked.test") ? "category2" : "category0", org_policy: null }));
+  });
+  siteCheck.listen(0, "127.0.0.1");
+  await once(siteCheck, "listening");
+
+  const inst = await start({
+    CLAUDE_LOCAL_BUILTIN_BROWSER: "1",
+    CLAUDE_LOCAL_UPSTREAM_MAP: JSON.stringify({ "releases.claude.com": `http://127.0.0.1:${siteCheck.address().port}` }),
+    CLAUDE_LOCAL_UPSTREAM_PROXY: `http://127.0.0.1:${upstreamProxy.address().port}`,
+  });
+  // 同时验证录制模板里 4112513247=false 与 blocked_by_org_tier 会被覆盖。
+  const tplDir = path.join(root, "builtin-browser-template");
+  fs.cpSync(path.join(root, "runtime"), tplDir, { recursive: true });
+  fs.writeFileSync(path.join(tplDir, "mock", ".codex-plus-template"), "");
+  fs.writeFileSync(path.join(tplDir, "mock", "bootstrap.json"), JSON.stringify({
+    org_growthbook: { hashing_algorithm: "djb2", features: { "4112513247": { defaultValue: false } } },
+    current_user_access: {
+      features: [
+        { feature: "cowork_browser_pane", status: "blocked_by_org_tier" },
+        { feature: "claude_browser_extension", status: "available" },
+      ],
+    },
+  }));
+  const tplInst = await start({
+    CLAUDE_LOCAL_BUILTIN_BROWSER: "1",
+    CLAUDE_LOCAL_CACHE_DIR: path.join(tplDir, ".cache"),
+  }, tplDir);
+  try {
+    // 开关关闭时这些接口和以前一样返回空对象，不会向外查询网址。
+    for (const pathname of ["/api/organizations/local/cowork_settings", "/api/web/domain_info/browser_extension?domain=example.com"]) {
+      const off = await request(service, pathname, { host: "claude.ai" });
+      assert.equal(off.status, 200);
+      assert.deepEqual(off.json, {});
+    }
+
+    // 托管模式与录制模板模式均放行 web 开关、cowork_browser_pane、cowork_settings 并停用 claude-in-chrome。
+    for (const [label, target] of [["managed", inst], ["template", tplInst]]) {
+      const boot = await request(target, "/edge-api/bootstrap", { host: "claude.ai" });
+      assert.equal(boot.status, 200, label);
+      assert.deepEqual(boot.json.org_growthbook.features["4112513247"], { defaultValue: true }, `${label} web flag 4112513247`);
+      const byName = new Map(boot.json.current_user_access.features.map((item) => [item.feature, item.status]));
+      assert.equal(byName.get("cowork_browser_pane"), "available", `${label} cowork_browser_pane`);
+      assert.equal(byName.get("claude_browser_extension"), "blocked_by_entitlement", `${label} claude_browser_extension`);
+
+      const access = await request(target, "/api/bootstrap/local/current_user_access", { host: "claude.ai" });
+      assert.equal(access.status, 200, label);
+      const accessMap = new Map(access.json.features.map((item) => [item.feature, item.status]));
+      assert.equal(accessMap.get("cowork_browser_pane"), "available", `${label} access cowork_browser_pane`);
+      assert.equal(accessMap.get("claude_browser_extension"), "blocked_by_entitlement", `${label} access claude_browser_extension`);
+
+      const settings = await request(target, "/api/organizations/local/cowork_settings", { host: "claude.ai" });
+      assert.equal(settings.status, 200, label);
+      assert.equal(settings.json.browser_pane_enabled, true, `${label} cowork_settings`);
+    }
+
+    // 外站安全检查：转发到官方匿名接口，结果原样采用；不带凭据、不带网址里的账号和锚点。
+    const check = (address) => request(inst, "/api/web/url_hash_check/browser_extension", {
+      host: "claude.ai", extraHeaders: { authorization: "Bearer local-token", cookie: "sessionKey=local" },
+      body: { url: address, max_supported_category: 4, max_policy_tier: 1 },
+    });
+    const safe = await check("https://user:secret@www.baidu.com/s?wd=test#part");
+    assert.equal(safe.status, 200);
+    assert.deepEqual(safe.json, { domain: "www.baidu.com", category: "category0", org_policy: null });
+    assert.deepEqual(siteChecks, [{
+      path: "/api/web/url_hash_check/browser_extension?anonymous=1",
+      authorization: undefined, cookie: undefined, address: "https://www.baidu.com/s?wd=test",
+      levels: { max_supported_category: 4, max_policy_tier: 1 },
+    }]);
+    assert.equal((await check("https://blocked.test/")).json.category, "category2");
+    const byDomain = await request(inst, "/api/web/domain_info/browser_extension?domain=blocked.test&max_supported_category=4&max_policy_tier=1", { host: "claude.ai" });
+    assert.deepEqual(byDomain.json, { domain: "blocked.test", category: "category2", org_policy: null });
+    assert.deepEqual(siteChecks.at(-1).levels, { max_supported_category: 4, max_policy_tier: 1 });
+    // 查不到分类时必须报错，不能当成安全网站。
+    for (const address of ["https://down.test/", "https://odd.test/"]) {
+      const failed = await check(address);
+      assert.equal(failed.status, 502, address);
+      assert.equal("category" in failed.json, false, address);
+    }
+    assert.equal((await check("not a url")).status, 400);
+
+    // 外层代理的明文 HTTP 转发：非本机、非 claude 域的绝对 URL 经代理放行；本机与 claude 域仍要求网关鉴权。
+    const rawHttp = (reqPath, hostHeader, extra = {}) => new Promise((resolve, reject) => {
+      const req = http.request({
+        hostname: "127.0.0.1",
+        port: inst.port,
+        path: reqPath,
+        method: "GET",
+        headers: { host: hostHeader, ...extra },
+      }, (res) => {
+        const chunks = [];
+        res.on("data", (c) => chunks.push(c));
+        res.on("error", reject);
+        res.on("end", () => resolve({ status: res.statusCode, text: Buffer.concat(chunks).toString("utf8") }));
+      });
+      req.on("error", reject);
+      req.end();
+    });
+
+    const proxied = await rawHttp("http://user:secret@example.test/hello?a=1#part", "example.test", { connection: "close, x-hop", "x-hop": "1" });
+    assert.equal(proxied.status, 200);
+    assert.equal(proxied.text, "plain-http-proxied");
+    assert.deepEqual(upstreamSeen, [{ method: "GET", url: "http://example.test/hello?a=1", host: "example.test", hop: undefined }]);
+
+    // 对方中途断开时只能断开，不能往网页内容里补写错误文字。
+    await assert.rejects(rawHttp("http://example.test/broken", "example.test"));
+
+    for (const host of ["127.0.0.1", "localhost.", "a.localhost.", "[::ffff:127.0.0.1]", "claude.ai."]) {
+      assert.notEqual((await rawHttp(`http://${host}/v1/models`, host)).text, "plain-http-proxied", host);
+    }
+    const blockedLoopback = await rawHttp("http://127.0.0.1/v1/models", "127.0.0.1");
+    assert.equal(blockedLoopback.status, 403);
+    const blockedClaude = await rawHttp("http://claude.ai/api/bootstrap", "claude.ai");
+    assert.equal(blockedClaude.status, 403);
+  } finally {
+    await stop(tplInst);
+    await stop(inst);
+    for (const server of [upstreamProxy, siteCheck]) {
+      server.closeAllConnections();
+      server.close();
+    }
   }
 });

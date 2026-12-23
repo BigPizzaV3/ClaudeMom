@@ -942,6 +942,12 @@ const ARTIFACT_ACCESS_FEATURES = {
     claude_code_remote_control: "available",
     cowork_remote_control: "available",
   } : {}),
+  ...(runtime.builtinBrowser ? {
+    // 放行内置浏览器面板权限，避免渲染进程将 coworkBrowserToolsEnabled 写回 false。
+    cowork_browser_pane: "available",
+    // 本地模式没有真实账号与 Chrome 扩展桥接，停用 claude-in-chrome 让模型直接使用内置浏览器。
+    claude_browser_extension: "blocked_by_entitlement",
+  } : {}),
 };
 
 function applyArtifactAccess(access) {
@@ -1109,6 +1115,17 @@ function forceDesignArtifacts(result, template) {
   };
 }
 
+// 内置浏览器外站与侧栏入口（frontend_preview_external_domains，javaHashId = 4112513247）。
+// 渲染进程一律按 Java hashCode 查 org_growthbook.features，托管空表与录制模板均未开启此项。
+const BUILTIN_BROWSER_WEB_FEATURE_ID = "4112513247";
+function forceBuiltinBrowserWeb(result) {
+  if (!result.org_growthbook?.features) return;
+  result.org_growthbook = {
+    ...result.org_growthbook,
+    features: { ...result.org_growthbook.features, [BUILTIN_BROWSER_WEB_FEATURE_ID]: { defaultValue: true } },
+  };
+}
+
 function handleDesignApi(req, res, p) {
   if (p === "/v1/design/move-gate") {
     json(res, { gate: "not_offered" });
@@ -1220,6 +1237,7 @@ function resolvedBootstrap() {
   allowProjectImages(result, template);
   forceProjects(result, template);
   forceDesignArtifacts(result, template);
+  if (runtime.builtinBrowser) forceBuiltinBrowserWeb(result);
   result.current_user_access = applyArtifactAccess(result.current_user_access ?? localUserAccess());
   result.gated_messages = withProjectMessages(result.gated_messages);
   if (useOfficialShell) {
@@ -1665,16 +1683,22 @@ async function mockApi(req, res, url) {
         features[id] = gbBool(true);
       }
     }
-    // 内置 Chromium 浏览器面板与 Chrome Web Store 扩展（builtinBrowser / coworkBrowser）。
+    // 内置 Chromium 浏览器面板与 Chrome Web Store 扩展（builtinBrowser / coworkBrowser）：
+    // 17519066/82412199/519660009/1310399734/1856403889/3990395613 为主进程 builtinBrowser 组开关，
+    // 3424452980/1951152674 为远程预览开关，
+    // 373905672 放行内置浏览器 Chrome Web Store 扩展，545063559 抑制停用 claude-in-chrome 后的组织提示。
     if (runtime.builtinBrowser) {
       for (const id of [
         "17519066",
         "82412199",
         "519660009",
         "1310399734",
+        "1856403889",
         "3990395613",
         "3424452980",
         "1951152674",
+        "373905672",
+        "545063559",
       ]) {
         features[id] = gbBool(true);
       }
@@ -2015,6 +2039,21 @@ async function mockApi(req, res, url) {
       joined: true,
       is_member: true,
     });
+  }
+  // 组织级 Cowork 设置：渲染进程读 browser_pane_enabled 并同步回主进程 coworkBrowserToolsEnabled。
+  if (runtime.builtinBrowser && method === "GET" && /^\/api\/organizations\/[^/]+\/cowork_settings$/.test(p)) {
+    return json(res, { browser_pane_enabled: true });
+  }
+  // 内置浏览器打开和操作外站前的安全分类检查。本地没有真实账号，改问官方的匿名接口。
+  if (runtime.builtinBrowser && method === "POST" && p === "/api/web/url_hash_check/browser_extension") {
+    return readBody(req, (raw) => {
+      const query = decodeJsonBody(req, raw);
+      return answerSiteCheck(res, query?.url, query);
+    });
+  }
+  if (runtime.builtinBrowser && method === "GET" && p === "/api/web/domain_info/browser_extension") {
+    const query = Object.fromEntries(url.searchParams);
+    return answerSiteCheck(res, `https://${query.domain || ""}/`, query);
   }
   // 组织详情不能带 Set-Cookie：Desktop 主进程监听 lastActiveOrg cookie，一变就重查插件白名单，
   // 而白名单检查正是请求这个接口——每次响应都重写 cookie 会形成死循环，主进程卡死、窗口点不动。
@@ -2861,6 +2900,40 @@ function upstreamCall(address, { method = "GET", headers = {}, body, limit = 8 *
     request.on("error", reject);
     request.end(payload);
   });
+}
+
+const SITE_CHECK_URL = "https://releases.claude.com/api/web/url_hash_check/browser_extension?anonymous=1";
+// 桌面端自己只等 5 秒。
+const SITE_CHECK_TIMEOUT_MS = 4500;
+const SITE_CATEGORIES = new Set(["category0", "category1", "category2", "category3", "category4"]);
+
+/**
+ * 网站安全分类：桌面端没有登录账号时用的就是这个匿名接口，只发网址，不带任何凭据。
+ * 查不到时如实报错，由桌面端按「未能检查」处理，不能冒充安全网站。
+ */
+async function answerSiteCheck(res, address, query) {
+  if (typeof address !== "string" || !URL.canParse(address)) return json(res, { error: "Invalid URL" }, 400);
+  const site = new URL(address);
+  if (!/^https?:$/.test(site.protocol)) return json(res, { error: "Invalid URL" }, 400);
+  site.username = site.password = site.hash = "";
+  const question = { url: site.href };
+  // 客户端声明自己认得的分类级别；不带的话，需要逐次确认的网站会被归成直接禁止。
+  for (const key of ["max_supported_category", "max_policy_tier"]) {
+    const level = Number(query?.[key]);
+    if (Number.isInteger(level) && level > 0) question[key] = level;
+  }
+  try {
+    const { status, body } = await upstreamCall(SITE_CHECK_URL, {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify(question), limit: 64 * 1024, timeout: SITE_CHECK_TIMEOUT_MS,
+    });
+    const answer = status === 200 ? JSON.parse(body.toString("utf8")) : null;
+    if (!SITE_CATEGORIES.has(answer?.category)) throw new Error(`site check answered ${status}`);
+    json(res, { domain: site.hostname, category: answer.category, org_policy: null });
+  } catch (error) {
+    log(`site check failed: ${error.message}`);
+    json(res, { error: "Site check unavailable" }, 502);
+  }
 }
 
 const fetchUpstream = (address, limit) => upstreamCall(address, { limit });
@@ -4028,9 +4101,79 @@ function handleDictationUpgrade(req, clientSocket, head) {
 
 inner?.on("upgrade", handleDictationUpgrade);
 
+function isBlockedHttpProxyHost(hostname) {
+  // 末尾的点和 IPv4 映射的 IPv6（URL 会写成 ::ffff:7f00:1）指向同一台主机，一并识别。
+  const bare = String(hostname || "").toLowerCase().replace(/^\[|\]$|\.+$/g, "");
+  return !bare ||
+    bare === "localhost" || bare.endsWith(".localhost") ||
+    bare === "0.0.0.0" || bare === "::" || bare === "::1" ||
+    /^127\./.test(bare) || /^::ffff:(?:7f[0-9a-f]{2}:|0:)/.test(bare) || MITM_HOSTS.test(bare);
+}
+
+// 去掉只对一段连接有效的头，包括 Connection 里点名的。原样转发会让另一侧误判连接能否复用。
+function endToEndHeaders(headers) {
+  const result = { ...headers };
+  const named = String(headers.connection || "").toLowerCase().split(",").map((name) => name.trim());
+  for (const name of [...named, "connection", "keep-alive", "proxy-connection", "proxy-authorization", "te", "upgrade"]) {
+    delete result[name];
+  }
+  return result;
+}
+
+// 非 claude 域名的明文 HTTP 代理转发（与 CONNECT 的 passThrough 对应）：
+// 内置浏览器打开 http:// 站点时，Chromium 直接发绝对地址请求到外层代理，不走 CONNECT。
+function passThroughHttp(req, res, target) {
+  const port = Number(target.port || 80);
+  if (port < 1 || port > 65535) return json(res, { error: "Invalid proxy target port" }, 400);
+  const headers = { ...endToEndHeaders(req.headers), host: target.host };
+  // 本机地址在进来之前已经拦下。
+  const viaProxy = Boolean(UPSTREAM_PROXY);
+  const options = viaProxy
+    ? {
+        host: UPSTREAM_PROXY.hostname.replace(/^\[|\]$/g, ""),
+        port: Number(UPSTREAM_PROXY.port || 80),
+        method: req.method,
+        path: target.origin + target.pathname + target.search,
+        headers: { ...headers, ...upstreamProxyAuth() },
+      }
+    : {
+        host: target.hostname.replace(/^\[|\]$/g, ""),
+        port,
+        method: req.method,
+        path: target.pathname + target.search,
+        headers,
+      };
+  const upstream = http.request(options, (upRes) => {
+    // 只限制连接和等响应头的时间，下载和长连接不掐断。
+    upstream.setTimeout(0);
+    res.writeHead(upRes.statusCode || 502, endToEndHeaders(upRes.headers));
+    upRes.on("error", () => res.destroy());
+    upRes.pipe(res);
+  });
+  upstream.setTimeout(PASS_THROUGH_CONNECT_TIMEOUT_MS, () => upstream.destroy(new Error("Upstream HTTP timeout")));
+  upstream.on("error", () => {
+    // 响应已经开始时只能断开，补写文字会混进网页内容。
+    if (res.headersSent) return res.destroy();
+    res.writeHead(502, { "content-type": "text/plain; charset=utf-8" });
+    res.end("Bad Gateway");
+  });
+  req.on("aborted", () => upstream.destroy());
+  res.on("close", () => { if (!res.writableEnded) upstream.destroy(); });
+  req.pipe(upstream);
+}
+
 // 外层 HTTP server：CONNECT 做 TLS 终止；普通 HTTP（桌面 CLI 的 ANTHROPIC_BASE_URL 流量）
 // 剥掉桌面端多发、上游网关不认的字段后转给本地 magpie。
 const outer = http.createServer((req, res) => {
+  if (!gatewayOnly && /^http:\/\//i.test(req.url || "")) {
+    let target;
+    try { target = new URL(req.url); } catch { target = null; }
+    if (target && target.protocol === "http:" && !isBlockedHttpProxyHost(target.hostname)) {
+      noteClient();
+      log(`PASS-THROUGH HTTP ${req.method} ${target.host}${target.pathname}`);
+      return passThroughHttp(req, res, target);
+    }
+  }
   const u = localRequestUrl(req.url, req.headers.host);
   if (!u) return json(res, { error: "Invalid request URL" }, 400);
   // 连接器登录的回调是浏览器直接打开的，带不了本地凭据：凭的是登录开始时发出去的随机 state。

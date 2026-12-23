@@ -3,6 +3,7 @@
 ## 未发布
 
 - 修复通过第三方上游使用新版 Claude Code 时前缀缓存命中率归零、用量大增的问题。Claude Code 会在系统提示词最前面加入一段内容会变化的计费信息，ClaudeMom 现在会在转发前将其去掉；上游使用 Anthropic 官方 OAuth 令牌时保留。（#72）
+- 修复开启「内置浏览器与扩展」后，Claude 仍无法使用内置浏览器、转而调用 Chrome 扩展并报「Claude in Chrome is not connected」的问题，`http://` 网页也能打开了。开启后不再提供 Claude in Chrome：它需要真实的 Claude 账号，在本地模式下无法连接。与官方客户端一样，打开和操作外部网站前会向 Anthropic 查询网站安全分类，只发送网址，不带账号信息。（#71）
 
 ## 0.1.21 - 2026-12-22
 
