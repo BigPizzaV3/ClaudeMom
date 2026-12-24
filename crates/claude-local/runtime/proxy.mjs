@@ -667,7 +667,7 @@ function normalizeEgressHost(raw) {
   value = value.replace(/^[a-z][a-z0-9+.-]*:\/\//i, "").split(/[/?#]/, 1)[0].trim();
   if (!value || value.length > 255 || /[\s\x00-\x1f\x7f]/.test(value)) return null;
   if (value === "*") return "*";
-  if (!/^(?:\*\.)?\.?[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*$/i.test(value)) {
+  if (!/^(?:\*\.|\.)?[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*$/i.test(value)) {
     return null;
   }
   return value;
@@ -1883,14 +1883,8 @@ async function mockApi(req, res, url) {
     if (method === "GET") return json(res, { ...ACCOUNT.settings });
     if (method === "PATCH" || method === "PUT") {
       return readBody(req, (raw) => {
-        let body;
-        try {
-          const text = raw.toString("utf8").trim();
-          body = text ? JSON.parse(text) : null;
-        } catch {
-          return json(res, { error: "Invalid account settings" }, 400);
-        }
-        if (!applyAccountSettingsPatch(body)) {
+        const parsed = decodeStrictJsonBody(req, raw);
+        if (!parsed.ok || !applyAccountSettingsPatch(parsed.value)) {
           return json(res, { error: "Invalid account settings" }, 400);
         }
         return json(res, { ...ACCOUNT.settings });
@@ -2213,11 +2207,26 @@ async function mockApi(req, res, url) {
   if (/^\/api\/organizations\/[^/]+$/.test(p)) {
     if (method === "PUT" || method === "PATCH") {
       return readBody(req, (raw) => {
-        const body = decodeJsonBody(req, raw);
-        const settingsPatch = body && typeof body.settings === "object" && !Array.isArray(body.settings)
-          ? { ...body, ...body.settings }
-          : body;
-        applyAccountSettingsPatch(settingsPatch);
+        const parsed = decodeStrictJsonBody(req, raw);
+        const body = parsed.ok && parsed.value && typeof parsed.value === "object" && !Array.isArray(parsed.value)
+          ? parsed.value
+          : null;
+        if (body) {
+          if (body.settings && typeof body.settings === "object" && !Array.isArray(body.settings)) {
+            applyAccountSettingsPatch(body.settings);
+          } else {
+            const egressPatch = {};
+            for (const key of [
+              "enabled_wiggle_egress",
+              "wiggle_egress_hosts_template",
+              "wiggle_egress_allowed_hosts",
+              "wiggle_egress_allowed_hosts_delta",
+            ]) {
+              if (Object.hasOwn(body, key)) egressPatch[key] = body[key];
+            }
+            if (Object.keys(egressPatch).length) applyAccountSettingsPatch(egressPatch);
+          }
+        }
         return json(res, ORG);
       });
     }
@@ -2538,16 +2547,33 @@ function readBody(req, cb) {
 }
 
 // Chat 的 completion 请求体可能被客户端按 gzip/br/deflate 压缩；直接 JSON.parse 会得到 {}。
-function decodeJsonBody(req, raw) {
+function decompressBody(req, raw) {
   const encoding = String(req.headers["content-encoding"] || "").toLowerCase().trim();
-  let bytes = raw;
+  if (!encoding) return { ok: true, bytes: raw };
   try {
-    if (encoding === "gzip" || encoding === "x-gzip") bytes = zlib.gunzipSync(raw);
-    else if (encoding === "br") bytes = zlib.brotliDecompressSync(raw);
-    else if (encoding === "deflate") bytes = zlib.inflateSync(raw);
+    if (encoding === "gzip" || encoding === "x-gzip") return { ok: true, bytes: zlib.gunzipSync(raw) };
+    if (encoding === "br") return { ok: true, bytes: zlib.brotliDecompressSync(raw) };
+    if (encoding === "deflate") return { ok: true, bytes: zlib.inflateSync(raw) };
   } catch {
-    bytes = raw;
+    return { ok: false, bytes: raw };
   }
+  return { ok: true, bytes: raw };
+}
+
+function decodeStrictJsonBody(req, raw) {
+  const decompressed = decompressBody(req, raw);
+  if (!decompressed.ok) return { ok: false, value: null };
+  try {
+    const text = decompressed.bytes.toString("utf8").trim();
+    return text ? { ok: true, value: JSON.parse(text) } : { ok: false, value: null };
+  } catch {
+    return { ok: false, value: null };
+  }
+}
+
+function decodeJsonBody(req, raw) {
+  const decompressed = decompressBody(req, raw);
+  const bytes = decompressed.ok ? decompressed.bytes : raw;
   try {
     return JSON.parse(bytes.toString("utf8") || "{}");
   } catch {

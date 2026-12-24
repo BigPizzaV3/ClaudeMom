@@ -3146,11 +3146,14 @@ test("Cowork sandbox network egress defaults to package_managers, supports allow
     assert.ok(hosts1.json.allowed_hosts.includes("registry.npmjs.org"));
     assert.ok(hosts1.json.allowed_hosts.includes("pypi.org"));
 
-    // 2. 通过 PATCH /api/account/settings 的 delta 添加自定义域名（含协议前缀规范化）
+    // 2. 通过 PATCH /api/account/settings 的 delta 添加自定义域名（含协议前缀规范化、拒绝 *.. 非法格式、支持 gzip）
     const addRes = await request(inst, "/api/account/settings", {
       host: "claude.ai",
       method: "PATCH",
-      body: { wiggle_egress_allowed_hosts_delta: { add: ["fuyao.aicubes.cn", "https://npm.internal.test/pkg"] } },
+      extraHeaders: { "content-encoding": "gzip" },
+      body: zlib.gzipSync(JSON.stringify({
+        wiggle_egress_allowed_hosts_delta: { add: ["fuyao.aicubes.cn", "https://npm.internal.test/pkg", "*..bad.example"] },
+      })),
     });
     assert.equal(addRes.status, 200);
     assert.deepEqual(addRes.json.wiggle_egress_allowed_hosts, ["fuyao.aicubes.cn", "npm.internal.test"]);
@@ -3190,15 +3193,19 @@ test("Cowork sandbox network egress defaults to package_managers, supports allow
     const hostsCustom = await request(inst, "/api/organizations/local/code_execution/egress_hosts", { host: "claude.ai" });
     assert.deepEqual(hostsCustom.json.allowed_hosts, ["fuyao.aicubes.cn"]);
 
-    // 4. PUT /api/organizations/:org 也可更新并绝不回写 Set-Cookie
+    // 4. PUT /api/organizations/:org 带顶层 name/uuid + settings 时仅应用 settings、不污染 ACCOUNT.settings，且绝不回写 Set-Cookie
     const orgDisable = await request(inst, "/api/organizations/local", {
       host: "claude.ai",
       method: "PUT",
-      body: { enabled_wiggle_egress: false },
+      body: { name: "Local", uuid: "org-temp-id", settings: { enabled_wiggle_egress: false } },
     });
     assert.equal(orgDisable.status, 200);
     assert.equal(orgDisable.headers["set-cookie"], undefined);
     assert.equal(orgDisable.json.settings.enabled_wiggle_egress, false);
+    const acctSettingsAfterOrgPut = await request(inst, "/api/account/settings", { host: "claude.ai" });
+    assert.equal(acctSettingsAfterOrgPut.status, 200);
+    assert.equal(Object.hasOwn(acctSettingsAfterOrgPut.json, "name"), false);
+    assert.equal(Object.hasOwn(acctSettingsAfterOrgPut.json, "uuid"), false);
     const hostsOff = await request(inst, "/api/organizations/local/code_execution/egress_hosts", { host: "claude.ai" });
     assert.deepEqual(hostsOff.json.allowed_hosts, []);
 
