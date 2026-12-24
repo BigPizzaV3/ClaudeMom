@@ -3022,3 +3022,217 @@ test("builtinBrowser unlocks web flag, cowork_settings, site blocklist check, di
     }
   }
 });
+
+test("Artifacts Design top-level /code/artifact/<uuid> opens viewer shell and supports local download (#3941)", async () => {
+  const created = await request(service, "/api/artifacts/mcp", {
+    host: "claude.ai",
+    extraHeaders: { origin: "https://claude.ai" },
+    body: {
+      jsonrpc: "2.0",
+      id: 3941,
+      method: "tools/call",
+      params: { name: "create_from_type", arguments: { type_slug: "design", title: "Landing Page" } },
+    },
+  });
+  assert.equal(created.status, 200);
+  const { slug, download_url } = JSON.parse(created.json.result.content[0].text);
+  assert.equal(download_url, `https://claude.ai/__claude_local/artifacts/${slug}/download`);
+
+  await request(service, "/api/artifacts/mcp", {
+    host: "claude.ai",
+    extraHeaders: { origin: "https://claude.ai" },
+    body: {
+      jsonrpc: "2.0",
+      id: 3942,
+      method: "tools/call",
+      params: {
+        name: "publish_version",
+        arguments: {
+          slug,
+          files: [
+            { path: "project/canvas.json", content: JSON.stringify({ title: "Landing Page", order: ["Artboard-1.dc.html"] }) },
+            { path: "project/Artboard-1.dc.html", content: "<!doctype html><h1>Design Preview</h1>" },
+          ],
+        },
+      },
+    },
+  });
+
+  // 顶层 WebContentsView / 侧栏 Design 直接打开 /code/artifact/<uuid>（无 product=viewer、非 iframe、带 ?surface=code 或 vanity 前缀）
+  for (const pathname of [
+    `/code/artifact/${slug}`,
+    `/code/artifact/${slug}/`,
+    `/code/artifact/${slug}?surface=code`,
+    `/code/artifact/landing-page-${slug}?org=local`,
+  ]) {
+    const view = await request(service, pathname, {
+      host: "claude.ai",
+      extraHeaders: { "sec-fetch-dest": "document" },
+    });
+    assert.equal(view.status, 200, pathname);
+    assert.match(view.bytes.toString("utf8"), new RegExp(`data-frame-uuid="${slug}"`), pathname);
+    assert.match(view.bytes.toString("utf8"), new RegExp(`data-frame-uchost="${slug}\\.claudeusercontent\\.com"`), pathname);
+  }
+
+  // frame-shell 请求 /i18n/frame-shell/* 不因本地词表未命中而崩掉连接
+  const shellI18n = await request(service, "/i18n/frame-shell/sign-in-headline.woff2", { host: "claude.ai" });
+  assert.ok([200, 404].includes(shellI18n.status), `unexpected status ${shellI18n.status}`);
+
+  // 主站与内容子域均提供本地 ZIP/单文件/HTML 下载（强制 attachment，不影响主站 raw 404 隔离）
+  const zipMain = await request(service, `/__claude_local/artifacts/${slug}/download`, { host: "claude.ai" });
+  assert.equal(zipMain.status, 200);
+  assert.equal(zipMain.headers["content-type"], "application/zip");
+  assert.match(zipMain.headers["content-disposition"], /^attachment;/);
+  assert.equal(zipMain.bytes.readUInt32LE(0), 0x04034b50);
+  assert.ok(zipMain.bytes.includes(Buffer.from("Design Preview")));
+
+  const fileMain = await request(service, `/__claude_local/artifacts/${slug}/download?path=project/Artboard-1.dc.html`, { host: "claude.ai" });
+  assert.equal(fileMain.status, 200);
+  assert.match(fileMain.bytes.toString("utf8"), /Design Preview/);
+
+  const zipFrameApi = await request(service, `/api/frame/${slug}/download`, { host: "claude.ai" });
+  assert.equal(zipFrameApi.status, 200);
+  assert.equal(zipFrameApi.headers["content-type"], "application/zip");
+
+  const zipSub = await request(service, `/__claude_local/artifacts/${slug}/download`, { host: `${slug}.claudeusercontent.com` });
+  assert.equal(zipSub.status, 200);
+  assert.equal(zipSub.headers["content-type"], "application/zip");
+
+  // 主站 raw 仍保持 404 隔离
+  const rawMain = await request(service, `/__claude_local/artifacts/${slug}/raw`, { host: "claude.ai" });
+  assert.equal(rawMain.status, 404);
+});
+
+test("Cowork sandbox network egress defaults to package_managers, supports allowlist CRUD, and persists across restarts (#3932)", async () => {
+  const stateFile = path.join(root, "egress-state.json");
+  const tplDir = path.join(root, "egress-template");
+  fs.cpSync(path.join(root, "runtime"), tplDir, { recursive: true });
+  fs.writeFileSync(path.join(tplDir, "mock", ".codex-plus-template"), "");
+  // 模拟录制模板里旧的关闭状态与 null 字段，验证会被实时本地出站设置覆盖。
+  fs.writeFileSync(path.join(tplDir, "mock", "bootstrap.json"), JSON.stringify({
+    account: {
+      settings: {
+        enabled_wiggle_egress: null,
+        wiggle_egress_allowed_hosts: null,
+        wiggle_egress_hosts_template: null,
+      },
+    },
+    current_user_access: {
+      features: [],
+      code_execution_network_egress_enabled: false,
+      code_execution_network_egress_template: "package_managers",
+      code_execution_network_egress_settable: "disabled",
+    },
+  }));
+
+  let inst = await start({
+    CLAUDE_LOCAL_STATE_FILE: stateFile,
+    CLAUDE_LOCAL_CACHE_DIR: path.join(tplDir, ".cache"),
+  }, tplDir);
+  try {
+    // 1. 默认开启 package_managers，覆盖录制模板里的 false / null
+    const boot1 = await request(inst, "/edge-api/bootstrap", { host: "claude.ai" });
+    assert.equal(boot1.status, 200);
+    assert.equal(boot1.json.account.settings.enabled_wiggle_egress, true);
+    assert.equal(boot1.json.account.settings.wiggle_egress_hosts_template, "package_managers");
+    assert.deepEqual(boot1.json.account.settings.wiggle_egress_allowed_hosts, []);
+    assert.equal(boot1.json.organization.settings.enabled_wiggle_egress, true);
+    assert.equal(boot1.json.current_user_access.code_execution_network_egress_enabled, true);
+    assert.equal(boot1.json.current_user_access.code_execution_network_egress_template, "package_managers");
+    assert.equal(boot1.json.current_user_access.code_execution_network_egress_settable, "switch");
+
+    const hosts1 = await request(inst, "/api/organizations/local/code_execution/egress_hosts", { host: "claude.ai" });
+    assert.equal(hosts1.status, 200);
+    assert.ok(hosts1.json.allowed_hosts.includes("registry.npmjs.org"));
+    assert.ok(hosts1.json.allowed_hosts.includes("pypi.org"));
+
+    // 2. 通过 PATCH /api/account/settings 的 delta 添加自定义域名（含协议前缀规范化）
+    const addRes = await request(inst, "/api/account/settings", {
+      host: "claude.ai",
+      method: "PATCH",
+      body: { wiggle_egress_allowed_hosts_delta: { add: ["fuyao.aicubes.cn", "https://npm.internal.test/pkg"] } },
+    });
+    assert.equal(addRes.status, 200);
+    assert.deepEqual(addRes.json.wiggle_egress_allowed_hosts, ["fuyao.aicubes.cn", "npm.internal.test"]);
+
+    const hosts2 = await request(inst, "/api/organizations/local/code_execution/egress_hosts", { host: "claude.ai" });
+    assert.ok(hosts2.json.allowed_hosts.includes("fuyao.aicubes.cn"));
+    assert.ok(hosts2.json.allowed_hosts.includes("npm.internal.test"));
+    assert.ok(hosts2.json.allowed_hosts.includes("registry.npmjs.org"));
+
+    // 3. 删除单个域名、切换 full_egress / custom 模板
+    const removeRes = await request(inst, "/api/account/settings", {
+      host: "claude.ai",
+      method: "PATCH",
+      body: { wiggle_egress_allowed_hosts_delta: { remove: ["npm.internal.test"] } },
+    });
+    assert.equal(removeRes.status, 200);
+    assert.deepEqual(removeRes.json.wiggle_egress_allowed_hosts, ["fuyao.aicubes.cn"]);
+
+    const fullRes = await request(inst, "/api/account/settings", {
+      host: "claude.ai",
+      method: "PATCH",
+      body: { wiggle_egress_hosts_template: "full_egress" },
+    });
+    assert.equal(fullRes.status, 200);
+    const hostsFull = await request(inst, "/api/organizations/local/code_execution/egress_hosts", { host: "claude.ai" });
+    assert.deepEqual(hostsFull.json.allowed_hosts, ["*"]);
+    const accessFull = await request(inst, "/api/bootstrap/local/current_user_access", { host: "claude.ai" });
+    assert.equal(accessFull.json.code_execution_network_egress_enabled, true);
+    assert.equal(accessFull.json.code_execution_network_egress_template, "full_egress");
+
+    const customRes = await request(inst, "/api/account/settings", {
+      host: "claude.ai",
+      method: "PATCH",
+      body: { wiggle_egress_hosts_template: "custom" },
+    });
+    assert.equal(customRes.status, 200);
+    const hostsCustom = await request(inst, "/api/organizations/local/code_execution/egress_hosts", { host: "claude.ai" });
+    assert.deepEqual(hostsCustom.json.allowed_hosts, ["fuyao.aicubes.cn"]);
+
+    // 4. PUT /api/organizations/:org 也可更新并绝不回写 Set-Cookie
+    const orgDisable = await request(inst, "/api/organizations/local", {
+      host: "claude.ai",
+      method: "PUT",
+      body: { enabled_wiggle_egress: false },
+    });
+    assert.equal(orgDisable.status, 200);
+    assert.equal(orgDisable.headers["set-cookie"], undefined);
+    assert.equal(orgDisable.json.settings.enabled_wiggle_egress, false);
+    const hostsOff = await request(inst, "/api/organizations/local/code_execution/egress_hosts", { host: "claude.ai" });
+    assert.deepEqual(hostsOff.json.allowed_hosts, []);
+
+    // 恢复为开启 + package_managers + fuyao.aicubes.cn，并校验非法 JSON 不破坏持久化状态
+    await request(inst, "/api/account/settings", {
+      host: "claude.ai",
+      method: "PATCH",
+      body: { enabled_wiggle_egress: true, wiggle_egress_hosts_template: "package_managers" },
+    });
+    const badPatch = await request(inst, "/api/account/settings", {
+      host: "claude.ai",
+      method: "PATCH",
+      body: "{not-json",
+    });
+    assert.equal(badPatch.status, 400);
+  } finally {
+    await stop(inst);
+  }
+
+  // 5. 重启代理后，白名单域名与模板设置从 stateFile 恢复
+  inst = await start({
+    CLAUDE_LOCAL_STATE_FILE: stateFile,
+    CLAUDE_LOCAL_CACHE_DIR: path.join(tplDir, ".cache"),
+  }, tplDir);
+  try {
+    const bootAfter = await request(inst, "/edge-api/bootstrap", { host: "claude.ai" });
+    assert.equal(bootAfter.status, 200);
+    assert.equal(bootAfter.json.account.settings.enabled_wiggle_egress, true);
+    assert.equal(bootAfter.json.account.settings.wiggle_egress_hosts_template, "package_managers");
+    assert.deepEqual(bootAfter.json.account.settings.wiggle_egress_allowed_hosts, ["fuyao.aicubes.cn"]);
+    const hostsAfter = await request(inst, "/api/organizations/local/code_execution/egress_hosts", { host: "claude.ai" });
+    assert.ok(hostsAfter.json.allowed_hosts.includes("fuyao.aicubes.cn"));
+    assert.ok(hostsAfter.json.allowed_hosts.includes("registry.npmjs.org"));
+  } finally {
+    await stop(inst);
+  }
+});

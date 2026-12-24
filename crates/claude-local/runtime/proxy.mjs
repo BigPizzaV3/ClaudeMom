@@ -648,17 +648,141 @@ function noteClient() {
   if (!readyWriteTimer) scheduleReadyWrite(500, 0);
 }
 
+const PACKAGE_MANAGER_HOSTS = [
+  "registry.npmjs.org", "npmjs.com", "www.npmjs.com", "npmjs.org", "www.npmjs.org",
+  "yarnpkg.com", "registry.yarnpkg.com",
+  "pypi.org", "files.pythonhosted.org", "pythonhosted.org",
+  "github.com", "objects.githubusercontent.com",
+  "archive.ubuntu.com", "security.ubuntu.com",
+  "crates.io", "index.crates.io", "static.crates.io",
+  "playwright.download.prss.microsoft.com", "cdn.playwright.dev",
+];
+const VALID_EGRESS_TEMPLATES = new Set(["package_managers", "custom", "full_egress"]);
+const MAX_EGRESS_HOSTS = 500;
+
+function normalizeEgressHost(raw) {
+  if (typeof raw !== "string") return null;
+  let value = raw.trim().toLowerCase();
+  if (!value) return null;
+  value = value.replace(/^[a-z][a-z0-9+.-]*:\/\//i, "").split(/[/?#]/, 1)[0].trim();
+  if (!value || value.length > 255 || /[\s\x00-\x1f\x7f]/.test(value)) return null;
+  if (value === "*") return "*";
+  if (!/^(?:\*\.)?\.?[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*$/i.test(value)) {
+    return null;
+  }
+  return value;
+}
+
+function normalizeEgressHostList(list) {
+  if (!Array.isArray(list)) return [];
+  const seen = new Set();
+  const result = [];
+  for (const item of list) {
+    const host = normalizeEgressHost(item);
+    if (!host || seen.has(host)) continue;
+    seen.add(host);
+    result.push(host);
+    if (result.length >= MAX_EGRESS_HOSTS) break;
+  }
+  return result;
+}
+
 const CONV_STATE = new Map();
 const NOTIFICATION_SETTINGS = new Map();
 const INSTALLED_PLUGINS = new Map(); // 插件 id → 安装时的目录记录
 const CONNECTORS = new Map(); // 连接器 uuid → 记录（见 connectors.mjs）
 const PROJECTS = new Map(); // 项目 uuid → 记录（见 projects.mjs）
+// 账号级可持久化设置：默认开启 Cowork 沙箱出站（package_managers），允许用户在设置页切换模板并增删白名单域名。
+const ACCOUNT_SETTINGS = {
+  enabled_wiggle_egress: true,
+  wiggle_egress_hosts_template: "package_managers",
+  wiggle_egress_allowed_hosts: [],
+  wiggle_egress_spotlight_viewed_at: "2026-01-01T00:00:00Z",
+};
 const OAUTH_CODE_SCOPES = new Map(); // 本地 OAuth authorize 签发的 code → scope
 let DEVICE_ROW = null; // Code 模式注册的设备行 {id, k, ...}
 const stateStore = gatewayOnly ? null : createStateStore(STATE_FILE, CONV_STATE, NOTIFICATION_SETTINGS, (warning) => {
   persistenceWarning = warning;
   console.error(warning);
-}, INSTALLED_PLUGINS, CONNECTORS, PROJECTS);
+}, INSTALLED_PLUGINS, CONNECTORS, PROJECTS, ACCOUNT_SETTINGS);
+
+function currentEgressSettings() {
+  const enabled = typeof ACCOUNT_SETTINGS.enabled_wiggle_egress === "boolean"
+    ? ACCOUNT_SETTINGS.enabled_wiggle_egress
+    : true;
+  const hostsTemplate = VALID_EGRESS_TEMPLATES.has(ACCOUNT_SETTINGS.wiggle_egress_hosts_template)
+    ? ACCOUNT_SETTINGS.wiggle_egress_hosts_template
+    : "package_managers";
+  const allowedHosts = normalizeEgressHostList(ACCOUNT_SETTINGS.wiggle_egress_allowed_hosts);
+  return { enabled, hostsTemplate, allowedHosts };
+}
+
+function effectiveCodeExecutionEgressHosts() {
+  const { enabled, hostsTemplate, allowedHosts } = currentEgressSettings();
+  if (!enabled) return [];
+  if (hostsTemplate === "full_egress") return ["*"];
+  if (hostsTemplate === "package_managers") {
+    return [...new Set([...PACKAGE_MANAGER_HOSTS, ...allowedHosts])];
+  }
+  return [...allowedHosts];
+}
+
+function syncAccountOrgSettings() {
+  const { enabled, hostsTemplate, allowedHosts } = currentEgressSettings();
+  ACCOUNT_SETTINGS.enabled_wiggle_egress = enabled;
+  ACCOUNT_SETTINGS.wiggle_egress_hosts_template = hostsTemplate;
+  ACCOUNT_SETTINGS.wiggle_egress_allowed_hosts = allowedHosts;
+  for (const [key, value] of Object.entries(ACCOUNT_SETTINGS)) {
+    if (key === "__proto__" || key === "constructor" || key === "prototype") continue;
+    ACCOUNT.settings[key] = value;
+  }
+  ORG.settings.enabled_wiggle_egress = enabled;
+  ORG.settings.wiggle_egress_hosts_template = hostsTemplate;
+  ORG.settings.wiggle_egress_allowed_hosts = allowedHosts;
+}
+syncAccountOrgSettings();
+
+function applyAccountSettingsPatch(patch) {
+  if (!patch || typeof patch !== "object" || Array.isArray(patch)) return false;
+  let hosts = normalizeEgressHostList(ACCOUNT_SETTINGS.wiggle_egress_allowed_hosts);
+  if (typeof patch.enabled_wiggle_egress === "boolean") {
+    ACCOUNT_SETTINGS.enabled_wiggle_egress = patch.enabled_wiggle_egress;
+  }
+  if (typeof patch.wiggle_egress_hosts_template === "string" && VALID_EGRESS_TEMPLATES.has(patch.wiggle_egress_hosts_template)) {
+    ACCOUNT_SETTINGS.wiggle_egress_hosts_template = patch.wiggle_egress_hosts_template;
+  }
+  if (Array.isArray(patch.wiggle_egress_allowed_hosts)) {
+    hosts = normalizeEgressHostList(patch.wiggle_egress_allowed_hosts);
+  }
+  const delta = patch.wiggle_egress_allowed_hosts_delta;
+  if (delta && typeof delta === "object" && !Array.isArray(delta)) {
+    if (Array.isArray(delta.remove) && delta.remove.length) {
+      const removed = new Set(normalizeEgressHostList(delta.remove));
+      hosts = hosts.filter((host) => !removed.has(host));
+    }
+    if (Array.isArray(delta.add) && delta.add.length) {
+      hosts = normalizeEgressHostList([...hosts, ...delta.add]);
+    }
+  }
+  ACCOUNT_SETTINGS.wiggle_egress_allowed_hosts = hosts;
+  for (const [key, value] of Object.entries(patch)) {
+    if (
+      key === "__proto__" || key === "constructor" || key === "prototype" ||
+      key.startsWith("internal_") || key.endsWith("_delta") ||
+      key === "enabled_wiggle_egress" || key === "wiggle_egress_hosts_template" || key === "wiggle_egress_allowed_hosts"
+    ) continue;
+    if (value === null || typeof value === "boolean" || (typeof value === "number" && Number.isFinite(value)) ||
+      (typeof value === "string" && value.length <= 512)) {
+      if (Object.keys(ACCOUNT_SETTINGS).length < 64 || Object.hasOwn(ACCOUNT_SETTINGS, key)) {
+        ACCOUNT_SETTINGS[key] = value;
+      }
+    }
+  }
+  syncAccountOrgSettings();
+  resolvedBootstrapCache = undefined;
+  stateStore?.flush();
+  return true;
+}
 const attachmentApi = gatewayOnly ? null : createAttachmentApi({ org: ORG.uuid, sessionKey: localSessionKey(ACCOUNT.uuid), json });
 function removeConversation(uuid) {
   attachmentApi.forget(uuid);
@@ -969,22 +1093,27 @@ function applyArtifactAccess(access) {
     }
     return mapped;
   };
+  const egress = currentEgressSettings();
   return {
     ...access,
     features: patchList(access.features, true),
     account_features: patchList(access.account_features, false),
+    code_execution_network_egress_enabled: egress.enabled,
+    code_execution_network_egress_template: egress.hostsTemplate,
+    code_execution_network_egress_settable: "switch",
   };
 }
 
 function localUserAccess() {
+  const egress = currentEgressSettings();
   return applyArtifactAccess({
     features: [],
     account_features: [],
     organization_permissions: [],
     core_skill_names: [],
-    code_execution_network_egress_enabled: false,
-    code_execution_network_egress_template: "",
-    code_execution_network_egress_settable: "disabled",
+    code_execution_network_egress_enabled: egress.enabled,
+    code_execution_network_egress_template: egress.hostsTemplate,
+    code_execution_network_egress_settable: "switch",
     artifacts_setting_blocks_classic_sharing: false,
     classic_sharing_block_reason: null,
   });
@@ -1749,6 +1878,25 @@ async function mockApi(req, res, url) {
     return json(res, { features });
   }
 
+  // 账户设置读写（含 Cowork 出站网络开关、模板及白名单域名增删持久化）。
+  if (p === "/api/account/settings") {
+    if (method === "GET") return json(res, { ...ACCOUNT.settings });
+    if (method === "PATCH" || method === "PUT") {
+      return readBody(req, (raw) => {
+        let body;
+        try {
+          const text = raw.toString("utf8").trim();
+          body = text ? JSON.parse(text) : null;
+        } catch {
+          return json(res, { error: "Invalid account settings" }, 400);
+        }
+        if (!applyAccountSettingsPatch(body)) {
+          return json(res, { error: "Invalid account settings" }, 400);
+        }
+        return json(res, { ...ACCOUNT.settings });
+      });
+    }
+  }
   // 账户页会直接读取 reasons.length；本地后端不开放账号删除。
   if (method === "GET" && p === "/api/account/deletion-allowed") {
     return json(res, { deletable: false, reasons: [], display_message: null });
@@ -2055,10 +2203,24 @@ async function mockApi(req, res, url) {
     const query = Object.fromEntries(url.searchParams);
     return answerSiteCheck(res, `https://${query.domain || ""}/`, query);
   }
+  // Cowork / Code Execution 出站域名白名单（Desktop 主进程用于生成沙箱网络允许列表）。
+  if (method === "GET" && /^\/api\/organizations\/[^/]+\/code_execution\/egress_hosts$/.test(p)) {
+    return json(res, { allowed_hosts: effectiveCodeExecutionEgressHosts() });
+  }
   // 组织详情不能带 Set-Cookie：Desktop 主进程监听 lastActiveOrg cookie，一变就重查插件白名单，
   // 而白名单检查正是请求这个接口——每次响应都重写 cookie 会形成死循环，主进程卡死、窗口点不动。
   // 活动组织的 cookie 由 bootstrap / account 等入口设置一次就够了。
   if (/^\/api\/organizations\/[^/]+$/.test(p)) {
+    if (method === "PUT" || method === "PATCH") {
+      return readBody(req, (raw) => {
+        const body = decodeJsonBody(req, raw);
+        const settingsPatch = body && typeof body.settings === "object" && !Array.isArray(body.settings)
+          ? { ...body, ...body.settings }
+          : body;
+        applyAccountSettingsPatch(settingsPatch);
+        return json(res, ORG);
+      });
+    }
     return json(res, ORG);
   }
   if (/\/dust\/generate_session_title$/.test(p) && method === "POST") {
@@ -3398,14 +3560,11 @@ function handle(req, res, hostHeader) {
   if (isMainClaudeHost && ["GET", "HEAD"].includes(req.method) && url.pathname.startsWith("/_shell/")) {
     if (artifactService.serveShellAsset(res, url.pathname)) return;
   }
-  // 查看器外壳：iframe / product=viewer 的 /code/artifact/<uuid>，以及短链 /artifact/<short>。
+  // 查看器外壳：/code/artifact/<id>、/code/frame/<id>、/artifact/<short> 及命中的类型路由（含顶层视图、WebContentsView 与 iframe）。
   if (
     isMainClaudeHost &&
     (req.method === "GET" || req.method === "HEAD") &&
-    /^\/(?:code\/(?:artifact|frame)|artifact)\/[0-9A-Za-z_-]{8,36}$/.test(url.pathname) &&
-    (url.searchParams.get("product") === "viewer" ||
-      req.headers["sec-fetch-dest"] === "iframe" ||
-      url.pathname.startsWith("/artifact/"))
+    artifactService.isViewerPath(url.pathname)
   ) {
     return artifactService.serveViewerShell(req, res, url);
   }
@@ -3474,24 +3633,30 @@ function handle(req, res, hostHeader) {
     ["GET", "HEAD"].includes(req.method)
   ) {
     const body = localI18n(localI18nPath);
-    const headers = {
-      "content-type": "application/json; charset=utf-8",
-      "content-length": body.length,
-      "cache-control": "no-store",
-      "x-content-type-options": "nosniff",
-    };
-    if (hostName === "assets-proxy.anthropic.com") headers["access-control-allow-origin"] = "*";
-    res.writeHead(200, headers);
-    return res.end(req.method === "HEAD" ? undefined : body);
+    if (body) {
+      const headers = {
+        "content-type": "application/json; charset=utf-8",
+        "content-length": body.length,
+        "cache-control": "no-store",
+        "x-content-type-options": "nosniff",
+      };
+      if (hostName === "assets-proxy.anthropic.com") headers["access-control-allow-origin"] = "*";
+      res.writeHead(200, headers);
+      return res.end(req.method === "HEAD" ? undefined : body);
+    }
   }
 
   const officialResourcePath = (() => {
     // 外壳用本机版本时，它引用的静态资源也从本机资源包出（见 useOfficialShell）。
     if (!["GET", "HEAD"].includes(req.method)) return null;
     if (!useOfficialShell) {
-      // 模板模式下 frame-shell.html 来自本机 ion-dist，它引用的 /assets/v1/* 也必须同源从本机出。
+      // 模板模式下 frame-shell.html 来自本机 ion-dist，它引用的 /assets/v1/*、/images/* 与 /i18n/frame-shell/* 也必须同源从本机出。
       if (!FRAME_ASSETS_AVAILABLE || !isMainClaudeHost) return null;
-      if (!/^\/assets\/v1\/[^\s]+\.(?:m?js|css|woff2?|ttf|otf|png|jpe?g|webp|gif|svg|ico|wasm|json)$/.test(url.pathname)) return null;
+      if (
+        !/^\/assets\/v1\/[^\s]+\.(?:m?js|css|woff2?|ttf|otf|png|jpe?g|webp|gif|svg|ico|wasm|json)$/.test(url.pathname) &&
+        !url.pathname.startsWith("/images/") &&
+        !url.pathname.startsWith("/i18n/frame-shell/")
+      ) return null;
       return officialAssets.read(url.pathname) ? url.pathname : null;
     }
     const mapI18nPath = (pathname) => {
@@ -3503,6 +3668,7 @@ function handle(req, res, hostHeader) {
     if (isMainClaudeHost && (
       url.pathname.startsWith("/assets/") ||
       url.pathname.startsWith("/audio/") ||
+      url.pathname.startsWith("/i18n/frame-shell/") ||
       url.pathname.startsWith("/i18n/") && !runtime.localization ||
       url.pathname.startsWith("/images/") ||
       ["/client-shell-v1.html", "/favicon-internal.ico", "/favicon-staging.ico", "/favicon.ico",
@@ -3515,6 +3681,7 @@ function handle(req, res, hostHeader) {
       if (
         pathname.startsWith("/assets/") ||
         pathname.startsWith("/audio/") ||
+        pathname.startsWith("/i18n/frame-shell/") ||
         pathname.startsWith("/i18n/") && !runtime.localization ||
         pathname.startsWith("/images/") ||
         ["/client-shell-v1.html", "/favicon-internal.ico", "/favicon-staging.ico", "/favicon.ico",

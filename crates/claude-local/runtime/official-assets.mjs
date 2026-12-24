@@ -350,9 +350,162 @@ function compareSemver(a, b) {
   return 0;
 }
 
+function buildFrameAssetReader(archivePath, entries, readRawEntry, closeFn) {
+  let runtimeManifestKey = null;
+  const contractVersions = [];
+  for (const key of entries.keys()) {
+    if (!runtimeManifestKey && /^runtime\/_runtime\/manifest\.[0-9a-f]+\.json$/i.test(key)) {
+      runtimeManifestKey = key;
+    }
+    const cm = key.match(/^runtime\/contracts\/([^/]+)\/index\.json$/);
+    if (cm) contractVersions.push(cm[1]);
+  }
+  contractVersions.sort(compareSemver);
+  const latestContractVersion = contractVersions.length ? contractVersions[contractVersions.length - 1] : null;
+
+  let closed = false;
+  const readMember = (member) => {
+    if (closed || !member) return null;
+    const entry = entries.get(member);
+    if (!entry || entry.size > MAX_RESOURCE_BYTES) return null;
+    try {
+      const body = readRawEntry(entry);
+      return {
+        body,
+        contentType: CONTENT_TYPES.get(path.extname(member).toLowerCase()) ?? "application/octet-stream",
+        member,
+      };
+    } catch {
+      return null;
+    }
+  };
+
+  const typeManifestCache = new Map();
+  const typeFilesCache = new Map();
+
+  return {
+    archivePath,
+    read(subpath) {
+      const norm = normalizeRelative(subpath);
+      return norm ? readMember(norm) : null;
+    },
+    readRuntime(subpath) {
+      const norm = normalizeRelative(subpath);
+      return norm ? readMember(`runtime/${norm}`) : null;
+    },
+    readRuntimeManifest() {
+      if (!runtimeManifestKey) return null;
+      const item = readMember(runtimeManifestKey);
+      return item ? { ...item, name: path.basename(runtimeManifestKey) } : null;
+    },
+    readLatestContract() {
+      if (!latestContractVersion) return null;
+      const item = readMember(`runtime/contracts/${latestContractVersion}/index.json`);
+      if (!item) return null;
+      try {
+        return { version: latestContractVersion, contract: JSON.parse(item.body.toString("utf8")) };
+      } catch {
+        return null;
+      }
+    },
+    readShell(subpath) {
+      const norm = normalizeRelative(subpath);
+      return norm ? readMember(`shell/${norm}`) : null;
+    },
+    readTypeManifest(typeName) {
+      const key = String(typeName || "").trim().toLowerCase();
+      if (!/^[a-z0-9_-]+$/.test(key)) return null;
+      if (typeManifestCache.has(key)) return typeManifestCache.get(key);
+      const item = readMember(`types/${key}.artifact.json`);
+      let parsed = null;
+      if (item) {
+        try { parsed = JSON.parse(item.body.toString("utf8")); } catch {}
+      }
+      typeManifestCache.set(key, parsed);
+      return parsed;
+    },
+    readTypeFile(typeName, subpath) {
+      const key = String(typeName || "").trim().toLowerCase();
+      const norm = normalizeRelative(subpath);
+      if (!/^[a-z0-9_-]+$/.test(key) || !norm) return null;
+      return readMember(`types/${key}/${norm}`);
+    },
+    listTypeFiles(typeName) {
+      const key = String(typeName || "").trim().toLowerCase();
+      if (!/^[a-z0-9_-]+$/.test(key)) return [];
+      if (typeFilesCache.has(key)) return typeFilesCache.get(key);
+      const prefix = `types/${key}/`;
+      const files = [];
+      for (const [member, entry] of entries) {
+        if (member.startsWith(prefix)) {
+          files.push({
+            path: member.slice(prefix.length),
+            size: entry.size,
+            contentType: CONTENT_TYPES.get(path.extname(member).toLowerCase()) ?? "application/octet-stream",
+          });
+        }
+      }
+      files.sort((a, b) => a.path.localeCompare(b.path));
+      typeFilesCache.set(key, files);
+      return files;
+    },
+    close() {
+      if (closed) return;
+      closed = true;
+      closeFn();
+    },
+  };
+}
+
+/** 回退读取解包目录形式的 resources/frame/（例如部分桌面构建把 frame 解包到磁盘目录）。 */
+function readUnpackedFrameDir(frameDir) {
+  let rootStat;
+  try {
+    rootStat = fs.lstatSync(frameDir);
+  } catch {
+    return null;
+  }
+  if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) return null;
+  const entries = new Map();
+  const walk = (directory, parent = "") => {
+    for (const dirent of fs.readdirSync(directory, { withFileTypes: true })) {
+      const name = dirent.name;
+      if (!name || name === "." || name === ".." || /[/\\\0]/.test(name)) continue;
+      const member = parent ? `${parent}/${name}` : name;
+      const full = path.join(directory, name);
+      let stat;
+      try {
+        stat = fs.lstatSync(full);
+      } catch {
+        continue;
+      }
+      if (stat.isSymbolicLink()) continue;
+      if (stat.isDirectory()) {
+        walk(full, member);
+        continue;
+      }
+      if (!stat.isFile() || stat.size > MAX_RESOURCE_BYTES) continue;
+      if (entries.size >= MAX_UNPACKED_ENTRIES) return;
+      entries.set(member, { path: full, size: stat.size });
+    }
+  };
+  try {
+    walk(frameDir);
+  } catch {
+    return null;
+  }
+  if (!entries.size) return null;
+  return buildFrameAssetReader(
+    frameDir,
+    entries,
+    (entry) => readUnpackedFile(entry.path, MAX_RESOURCE_BYTES),
+    () => {},
+  );
+}
+
 /**
- * 从本机 Claude Desktop 的 `app.asar` 里直接读取官方内置的 `resources/frame/`
- * （frame 运行时 `_runtime/*`、viewer shell、以及 design/slides 类型应用）。
+ * 从本机 Claude Desktop 的 `app.asar`（含 `app.asar.unpacked`）或解包的 `resources/frame/`
+ * 读取官方内置的 `resources/frame/`（frame 运行时 `_runtime/*`、viewer shell、以及 design/slides 类型应用）。
  * 这样普通用户装完即用，无需另行录制 `frame-runtime/`，仓库也不分发官方文件。
  * 找不到或不含 `resources/frame/` 时返回 null。
  */
@@ -366,27 +519,39 @@ export function createFrameAssets(resourcesDir) {
     return null;
   }
   const archivePath = path.join(realResources, "app.asar");
+  const unpackedFrameRoot = path.join(realResources, "app.asar.unpacked", "resources", "frame");
+  const fallbackFrameDirs = [
+    path.join(realResources, "frame"),
+    unpackedFrameRoot,
+  ];
+  const tryFallbackDirs = () => {
+    for (const dir of fallbackFrameDirs) {
+      const reader = readUnpackedFrameDir(dir);
+      if (reader) return reader;
+    }
+    return null;
+  };
   let metadata;
   try {
     metadata = fs.lstatSync(archivePath);
   } catch {
-    return null;
+    return tryFallbackDirs();
   }
   if (!metadata.isFile() || metadata.isSymbolicLink() || metadata.size < 24 || metadata.size > MAX_ARCHIVE_BYTES) {
-    return null;
+    return tryFallbackDirs();
   }
 
   let fd;
   try {
     fd = fs.openSync(archivePath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
   } catch {
-    return null;
+    return tryFallbackDirs();
   }
   try {
     const stat = fs.fstatSync(fd);
     if (!stat.isFile() || stat.size !== metadata.size || stat.dev !== metadata.dev || stat.ino !== metadata.ino) {
       fs.closeSync(fd);
-      return null;
+      return tryFallbackDirs();
     }
     const prefix = readExactly(fd, 16, 0);
     const headerSize = prefix.readUInt32LE(4);
@@ -401,13 +566,13 @@ export function createFrameAssets(resourcesDir) {
       16 + jsonSize > payloadStart
     ) {
       fs.closeSync(fd);
-      return null;
+      return tryFallbackDirs();
     }
     const header = JSON.parse(readExactly(fd, jsonSize, 16).toString("utf8"));
     const frameNode = header?.files?.resources?.files?.frame;
     if (!frameNode || typeof frameNode !== "object" || !frameNode.files || typeof frameNode.files !== "object") {
       fs.closeSync(fd);
-      return null;
+      return tryFallbackDirs();
     }
 
     const entries = new Map();
@@ -424,9 +589,18 @@ export function createFrameAssets(resourcesDir) {
           }
           continue;
         }
-        if (entry.link !== undefined || entry.unpacked === true ||
-          !Number.isSafeInteger(entry.size) || entry.size < 0 ||
-          typeof entry.offset !== "string" || !/^(0|[1-9][0-9]*)$/.test(entry.offset)) {
+        if (entry.link !== undefined || !Number.isSafeInteger(entry.size) || entry.size < 0) {
+          continue;
+        }
+        if (entry.unpacked === true) {
+          const full = path.resolve(unpackedFrameRoot, member);
+          const root = path.resolve(unpackedFrameRoot);
+          if (full.startsWith(root + path.sep)) {
+            entries.set(member, { path: full, size: entry.size });
+          }
+          continue;
+        }
+        if (typeof entry.offset !== "string" || !/^(0|[1-9][0-9]*)$/.test(entry.offset)) {
           continue;
         }
         const offset = Number(entry.offset);
@@ -437,115 +611,21 @@ export function createFrameAssets(resourcesDir) {
     walk(frameNode.files);
     if (!entries.size) {
       fs.closeSync(fd);
-      return null;
+      return tryFallbackDirs();
     }
 
-    let runtimeManifestKey = null;
-    const contractVersions = [];
-    for (const key of entries.keys()) {
-      if (!runtimeManifestKey && /^runtime\/_runtime\/manifest\.[0-9a-f]+\.json$/i.test(key)) {
-        runtimeManifestKey = key;
-      }
-      const cm = key.match(/^runtime\/contracts\/([^/]+)\/index\.json$/);
-      if (cm) contractVersions.push(cm[1]);
-    }
-    contractVersions.sort(compareSemver);
-    const latestContractVersion = contractVersions.length ? contractVersions[contractVersions.length - 1] : null;
-
-    let closed = false;
-    const readMember = (member) => {
-      if (closed || !member) return null;
-      const entry = entries.get(member);
-      if (!entry || entry.size > MAX_RESOURCE_BYTES) return null;
-      try {
-        const body = entry.size ? readExactly(fd, entry.size, entry.offset) : Buffer.alloc(0);
-        return {
-          body,
-          contentType: CONTENT_TYPES.get(path.extname(member).toLowerCase()) ?? "application/octet-stream",
-          member,
-        };
-      } catch {
-        return null;
-      }
-    };
-
-    const typeManifestCache = new Map();
-    const typeFilesCache = new Map();
-
-    return {
+    return buildFrameAssetReader(
       archivePath,
-      read(subpath) {
-        const norm = normalizeRelative(subpath);
-        return norm ? readMember(norm) : null;
-      },
-      readRuntime(subpath) {
-        const norm = normalizeRelative(subpath);
-        return norm ? readMember(`runtime/${norm}`) : null;
-      },
-      readRuntimeManifest() {
-        if (!runtimeManifestKey) return null;
-        const item = readMember(runtimeManifestKey);
-        return item ? { ...item, name: path.basename(runtimeManifestKey) } : null;
-      },
-      readLatestContract() {
-        if (!latestContractVersion) return null;
-        const item = readMember(`runtime/contracts/${latestContractVersion}/index.json`);
-        if (!item) return null;
-        try {
-          return { version: latestContractVersion, contract: JSON.parse(item.body.toString("utf8")) };
-        } catch {
-          return null;
-        }
-      },
-      readShell(subpath) {
-        const norm = normalizeRelative(subpath);
-        return norm ? readMember(`shell/${norm}`) : null;
-      },
-      readTypeManifest(typeName) {
-        const key = String(typeName || "").trim().toLowerCase();
-        if (!/^[a-z0-9_-]+$/.test(key)) return null;
-        if (typeManifestCache.has(key)) return typeManifestCache.get(key);
-        const item = readMember(`types/${key}.artifact.json`);
-        let parsed = null;
-        if (item) {
-          try { parsed = JSON.parse(item.body.toString("utf8")); } catch {}
-        }
-        typeManifestCache.set(key, parsed);
-        return parsed;
-      },
-      readTypeFile(typeName, subpath) {
-        const key = String(typeName || "").trim().toLowerCase();
-        const norm = normalizeRelative(subpath);
-        if (!/^[a-z0-9_-]+$/.test(key) || !norm) return null;
-        return readMember(`types/${key}/${norm}`);
-      },
-      listTypeFiles(typeName) {
-        const key = String(typeName || "").trim().toLowerCase();
-        if (!/^[a-z0-9_-]+$/.test(key)) return [];
-        if (typeFilesCache.has(key)) return typeFilesCache.get(key);
-        const prefix = `types/${key}/`;
-        const files = [];
-        for (const [member, entry] of entries) {
-          if (member.startsWith(prefix)) {
-            files.push({
-              path: member.slice(prefix.length),
-              size: entry.size,
-              contentType: CONTENT_TYPES.get(path.extname(member).toLowerCase()) ?? "application/octet-stream",
-            });
-          }
-        }
-        files.sort((a, b) => a.path.localeCompare(b.path));
-        typeFilesCache.set(key, files);
-        return files;
-      },
-      close() {
-        if (closed) return;
-        closed = true;
+      entries,
+      (entry) => entry.path
+        ? readUnpackedFile(entry.path, MAX_RESOURCE_BYTES)
+        : (entry.size ? readExactly(fd, entry.size, entry.offset) : Buffer.alloc(0)),
+      () => {
         try { fs.closeSync(fd); } catch {}
       },
-    };
+    );
   } catch {
     try { fs.closeSync(fd); } catch {}
-    return null;
+    return tryFallbackDirs();
   }
 }
