@@ -24,9 +24,11 @@ use crate::settings::ClaudeLocalSettings;
 mod linux;
 #[cfg(any(not(target_os = "linux"), test))]
 mod full_mode;
+#[cfg(windows)]
+mod windows_takeover;
 #[cfg(not(target_os = "linux"))]
 use full_mode::desktop::{
-    ca_trusted, executable, gracefully_close_desktop_pids, is_our_proxy, launch_original,
+    ca_trusted, executable, is_our_proxy, launch_original,
     prepare_dictation, quit_claude_with_proxy, ready_port, reap_orphan_proxies, recorded_data_dir,
     source_supported, spawn_detached, sync_model_compact_windows, terminate_pid, trust_ca,
     untrust_ca,
@@ -2215,6 +2217,11 @@ pub fn try_takeover_unmanaged_desktop(ignored_pids: &[u32]) -> Result<TakeoverOu
         return Ok(TakeoverOutcome::Idle);
     }
 
+    #[cfg(windows)]
+    let candidate = match windows_takeover::candidate(&pids) {
+        Ok(identity) => identity,
+        Err(error) => return Ok(TakeoverOutcome::NotReady { pids, reason: format!("{error:#}") }),
+    };
     let root = root_dir();
     let source = source_app();
     if !source_supported(&source) {
@@ -2251,8 +2258,19 @@ pub fn try_takeover_unmanaged_desktop(ignored_pids: &[u32]) -> Result<TakeoverOu
         });
     }
 
-    // 所有前置条件均就绪，先优雅关闭未接管的官方实例，再经本地服务重开。
-    if !gracefully_close_desktop_pids(&pids, Duration::from_secs(4))? {
+    // Windows 的 WM_CLOSE 可以只隐藏窗口。先核对目标，再请求退出。
+    #[cfg(windows)]
+    {
+        if let Err(error) = windows_takeover::request_exit(&pids, candidate, &source) {
+            return Ok(TakeoverOutcome::NotReady { pids, reason: format!("{error:#}") });
+        }
+        let now = host().load_config()?;
+        if !now.enabled || !now.auto_takeover || config_hash(&now) != config_hash(&config) {
+            bail!("接管过程中设置发生变化，取消本次重启");
+        }
+    }
+    #[cfg(not(windows))]
+    if !full_mode::desktop::gracefully_close_desktop_pids(&pids, Duration::from_secs(4))? {
         bail!("原版 Claude 未在 4 秒内退出，跳过本次自动接管");
     }
     let (mut message, sync_summary) = launch_claude_under_lock(&op, &config, &root, &source)?;

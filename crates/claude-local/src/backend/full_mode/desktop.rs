@@ -110,6 +110,7 @@ pub(in crate::backend) fn quit_claude_with_proxy(port: u16) -> Result<bool> {
     Ok(true)
 }
 
+#[cfg(not(windows))]
 /// 仅发优雅退出信号给指定主进程（绝不强制 SIGKILL，避免误杀未保存对话），返回是否在超时内全部退出。
 pub(in crate::backend) fn gracefully_close_desktop_pids(pids: &[u32], timeout: Duration) -> Result<bool> {
     if pids.is_empty() {
@@ -123,12 +124,6 @@ pub(in crate::backend) fn gracefully_close_desktop_pids(pids: &[u32], timeout: D
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .status();
-        }
-    }
-    #[cfg(windows)]
-    {
-        for pid in pids {
-            crate::winproc::request_process_close(*pid);
         }
     }
     let deadline = Instant::now() + timeout;
