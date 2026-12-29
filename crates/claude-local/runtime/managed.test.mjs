@@ -953,6 +953,25 @@ test("clean managed runtime uses synthetic bootstrap and configured catalogs wit
   assert.deepEqual(defaultLocaleCatalog.json, { message: "translated" });
 });
 
+test("disabling localization serves English identity data from a recorded zh-Hans template", async () => {
+  const recordedDir = path.join(root, "recorded-english");
+  fs.mkdirSync(path.join(recordedDir, ".cache"), { recursive: true });
+  fs.cpSync(path.join(here, "mock-templates", "0f183c1216"), path.join(recordedDir, "mock"), { recursive: true });
+  const instance = await start({ CLAUDE_LOCAL_RECORDED_DIR: recordedDir, CLAUDE_LOCAL_LOCALIZATION: "0" });
+  try {
+    for (const pathname of ["/api/bootstrap", "/edge-api/bootstrap", "/api/bootstrap/local/app_start"]) {
+      const bootstrap = await request(instance, pathname, { host: "claude.ai" });
+      assert.equal(bootstrap.status, 200, pathname);
+      assert.equal(bootstrap.json.locale, "en-US", pathname);
+    }
+    const profile = await request(instance, "/api/account_profile", { host: "claude.ai" });
+    assert.equal(profile.status, 200);
+    assert.equal(profile.json.locale, "en-US");
+  } finally {
+    await stop(instance);
+  }
+});
+
 test("organization detail never resets the active-org cookie (Desktop re-checks the allowlist on every change)", async () => {
   // Desktop 主进程监听 lastActiveOrg cookie，一变就请求 /api/organizations/<id> 查插件白名单；
   // 这个接口再下发 cookie 就是死循环（实测 1600+ 次/秒，主进程卡死、窗口点不动）。

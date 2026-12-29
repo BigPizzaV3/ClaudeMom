@@ -1032,7 +1032,7 @@ function normalizeLocalIdentity(source = {}) {
     org_uuid: ORG.uuid,
     active_org_uuid: ORG.uuid,
     organization_uuid: ORG.uuid,
-    locale: runtime.localization ? "zh-Hans" : (payload.locale || "en-US"),
+    locale: runtime.localization ? "zh-Hans" : "en-US",
   };
 }
 
@@ -1048,7 +1048,7 @@ function normalizeAccountProfile(source = {}) {
     display_name: ACCOUNT.name,
     full_name: ACCOUNT.name,
     email_address: ACCOUNT.email,
-    locale: runtime.localization ? "zh-Hans" : (profile.locale || "en-US"),
+    locale: runtime.localization ? "zh-Hans" : "en-US",
     membership: localMembership(),
     memberships: [localMembership()],
     workspace_memberships: [localMembership()],
