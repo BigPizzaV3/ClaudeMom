@@ -112,6 +112,24 @@ test("unsupported request content is rejected before any network call", async ()
   assert.equal(JSON.parse(result.text).error.type, "invalid_request_error");
 });
 
+test("tool search history reaches the Responses upstream instead of failing the request", async (t) => {
+  let received;
+  const gateway = await fixture(t, (_req, res, body) => {
+    received = body;
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify(completed));
+  });
+  const reference = { type: "tool_reference", tool_name: "mcp__docs__search" };
+  const result = await call(gateway, { ...request, messages: [
+    { role: "assistant", content: [{ type: "tool_use", id: "call_t", name: "ToolSearch", input: { query: "docs" } }] },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: "call_t", content: [reference] }] },
+  ] });
+  assert.equal(result.status, 200, result.text);
+  assert.equal(received.input[0].type, "function_call");
+  assert.deepEqual(received.input[1], { type: "function_call_output", call_id: "call_t",
+    output: [{ type: "input_text", text: '{"tool_name":"mcp__docs__search","type":"tool_reference"}' }] });
+});
+
 const screenshot = { type: "image", source: { type: "base64", media_type: "image/webp",
   data: "UklGRh4AAABXRUJQVlA4TBEAAAAvAkAAAAfQmz70vP+BiOh/AAA=" } };
 

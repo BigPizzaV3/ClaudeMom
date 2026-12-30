@@ -73,11 +73,71 @@ function contentPart(block) {
   throw invalid(`Unsupported content block: ${block.type || "unknown"}`);
 }
 
+// 照搬 cc-switch 的 Responses 转换：Anthropic 托管工具留下的内容块在 Responses 里没有同名
+// item。配对的 server_tool_use + web_search_tool_result 还原为一个 web_search_call item；
+// 其余托管块（tool_reference、tool_search_tool_result、web_fetch_tool_result 等）在消息里
+// 直接跳过，工具结果里的则按排序键的 canonical JSON 序列化为文本保留。
+const HOSTED_TOOL_BLOCKS = new Set([
+  "tool_reference",
+  "tool_search_tool_result",
+  "web_search_tool_result",
+  "web_search_tool_use",
+  "web_fetch_tool_result",
+  "mcp_tool_use",
+  "mcp_tool_result",
+  "container_upload",
+  "code_execution_tool_result",
+  "bash_code_execution_tool_result",
+  "text_editor_code_execution_tool_result",
+]);
+
+function hostedToolBlock(block) {
+  return record(block) && HOSTED_TOOL_BLOCKS.has(block.type);
+}
+
+function canonicalJson(value) {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+  if (record(value)) {
+    return `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${canonicalJson(value[key])}`).join(",")}}`;
+  }
+  return JSON.stringify(value);
+}
+
+function toolOutputPart(block) {
+  if (hostedToolBlock(block)) return { type: "input_text", text: canonicalJson(block) };
+  return contentPart(block);
+}
+
+function webSearchCall(block, result) {
+  const input = record(block.input) ? block.input : null;
+  const has = (key) => input !== null && Object.prototype.hasOwnProperty.call(input, key);
+  const isString = (key) => has(key) && typeof input[key] === "string";
+  const actionType = isString("pattern") && isString("url") ? "find_in_page"
+    : isString("url") && !has("query") && !has("queries") ? "open_page" : "search";
+  const fields = { find_in_page: ["url", "pattern"], open_page: ["url"] }[actionType] || ["query", "queries"];
+  const action = { type: actionType };
+  for (const field of fields) if (has(field)) action[field] = input[field];
+  if (actionType === "search" && Array.isArray(result.content)) {
+    const seen = new Set();
+    const sources = [];
+    for (const entry of result.content) {
+      const url = record(entry) ? entry.url : null;
+      if (typeof url !== "string" || !url || seen.has(url)) continue;
+      seen.add(url);
+      sources.push({ type: "url", url });
+    }
+    if (sources.length) action.sources = sources;
+  }
+  const failed = result.is_error === true
+    || (record(result.content) && typeof result.content.type === "string" && result.content.type.endsWith("_error"));
+  return { type: "web_search_call", id: block.id, status: failed ? "failed" : "completed", action };
+}
+
 function toolOutput(block) {
   const content = block.content ?? "";
   if (typeof content === "string" && !block.is_error) return content;
   const parts = typeof content === "string" ? [{ type: "input_text", text: content }]
-    : Array.isArray(content) ? content.map(contentPart) : null;
+    : Array.isArray(content) ? content.map(toolOutputPart) : null;
   if (!parts) throw invalid("tool_result content must be text or content blocks");
   return block.is_error ? [{ type: "input_text", text: "[Tool execution error]" }, ...parts] : parts;
 }
@@ -105,6 +165,12 @@ function toInput(messages) {
     }
     const blocks = typeof message.content === "string" ? [{ type: "text", text: message.content }] : message.content;
     if (!Array.isArray(blocks)) throw invalid("Message content must be text or content blocks");
+    const webSearchResults = new Map();
+    for (const block of blocks) {
+      if (record(block) && block.type === "web_search_tool_result" && typeof block.tool_use_id === "string" && block.tool_use_id) {
+        webSearchResults.set(block.tool_use_id, block);
+      }
+    }
     let pending = [];
     const flush = () => {
       if (!pending.length) return;
@@ -133,6 +199,14 @@ function toInput(messages) {
         // Only opaque Responses reasoning produced by this adapter is replayed.
         const item = reasoningItem(block);
         if (item) input.push(item);
+      } else if (block.type === "server_tool_use") {
+        const result = typeof block.id === "string" && block.id ? webSearchResults.get(block.id) : undefined;
+        if (result) {
+          flush();
+          input.push(webSearchCall(block, result));
+        }
+      } else if (hostedToolBlock(block)) {
+        // 未配对的 server_tool_use 与 tool_reference / tool_search_tool_result 等托管工具痕迹：与 cc-switch 一样跳过。
       } else pending.push(contentPart(block));
     }
     flush();

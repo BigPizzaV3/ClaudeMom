@@ -96,7 +96,7 @@ OpenAI Responses 在本机转换文本、图片、PDF、函数工具调用和流
 
 使用 Responses 时，消息和工具结果里的内嵌 WebP 截图会在本机转为 JPEG，兼容只接收 JPEG 或 PNG 的上游。已有会话重发历史消息或使用 `/compact` 时同样生效，无需改写历史文件。原图、预览和 Anthropic Messages 请求保持不变。
 
-Responses 适配暂不支持 Anthropic 托管工具、`tool_reference` 内容块或非空 `stop_sequences`，遇到这些请求会明确报错。OpenAI Chat Completions 和 Gemini 协议不在此次支持范围内。
+Responses 适配暂不支持 Anthropic 托管工具（`tools` 里的内置工具定义）或非空 `stop_sequences`，遇到这些请求会明确报错。工具搜索、联网搜索等托管工具留在历史里的内容块不会报错，转换逻辑与 cc-switch 一致：配对的 `server_tool_use` 与 `web_search_tool_result` 还原为 Responses 的 `web_search_call`，其余这类块（`tool_reference`、`tool_search_tool_result`、`web_fetch_tool_result` 等）在消息里跳过，工具结果里的转成按键排序的 JSON 文本保留给模型。OpenAI Chat Completions 和 Gemini 协议不在此次支持范围内。
 
 欢迎提 issue 和 PR，一起把 Claude 桌面版用得更顺手！
 
