@@ -64,6 +64,73 @@ test("mixed text, tool calls, outputs, and follow-up text retain their original 
   assert.deepEqual(mapped.input[6].output, [{ type: "input_text", text: "[Tool execution error]" }, { type: "input_text", text: "not found" }]);
 });
 
+test("tool search blocks are skipped at message level and kept as canonical JSON text inside tool results", () => {
+  const reference = { type: "tool_reference", tool_name: "mcp__docs__search" };
+  const mapped = toResponsesRequest(request({ messages: [
+    { role: "assistant", content: [
+      { type: "server_tool_use", id: "srv_1", name: "tool_search_tool_regex", input: { query: "docs" } },
+      { type: "tool_search_tool_result", tool_use_id: "srv_1", content: { type: "tool_search_tool_search_result", tool_references: [reference] } },
+      { type: "web_fetch_tool_result", tool_use_id: "srv_2", content: { type: "web_fetch_result", url: "https://example.com" } },
+      { type: "text", text: "Found a tool" },
+    ] },
+    { role: "user", content: [reference, { type: "text", text: "continue" }] },
+    { role: "assistant", content: [{ type: "tool_use", id: "call_t", name: "ToolSearch", input: { query: "select:mcp__docs__search" } }] },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: "call_t", content: [
+      { type: "text", text: "Loaded tool" },
+      reference,
+    ] }] },
+  ] }));
+  assert.deepEqual(mapped.input, [
+    { role: "assistant", content: "Found a tool" },
+    { role: "user", content: [{ type: "input_text", text: "continue" }] },
+    { type: "function_call", call_id: "call_t", name: "ToolSearch", arguments: '{"query":"select:mcp__docs__search"}' },
+    { type: "function_call_output", call_id: "call_t", output: [
+      { type: "input_text", text: "Loaded tool" },
+      { type: "input_text", text: '{"tool_name":"mcp__docs__search","type":"tool_reference"}' },
+    ] },
+  ]);
+});
+
+test("paired hosted web search history is replayed as Responses web_search_call items", () => {
+  const mapped = toResponsesRequest(request({ messages: [
+    { role: "assistant", content: [
+      { type: "server_tool_use", id: "ws_search", name: "web_search", input: { queries: ["Rust ownership", "Rust borrowing"] } },
+      { type: "web_search_tool_result", tool_use_id: "ws_search", content: [
+        { type: "web_search_result", url: "https://example.test/ownership" },
+        { type: "web_search_result", url: "https://example.test/ownership" },
+        { type: "web_search_result", url: "https://example.test/borrowing" },
+      ] },
+      { type: "text", text: "Documented here." },
+      { type: "server_tool_use", id: "ws_find", name: "web_search", input: { url: "https://example.test/borrowing", pattern: "borrow" } },
+      { type: "web_search_tool_result", tool_use_id: "ws_find", content: { type: "web_fetch_result", url: "https://example.test/borrowing" } },
+      { type: "server_tool_use", id: "ws_open", name: "web_search", input: { url: "https://example.test/borrowing" } },
+      { type: "web_search_tool_result", tool_use_id: "ws_open", content: { type: "web_fetch_result", url: "https://example.test/borrowing" } },
+      { type: "server_tool_use", id: "ws_failed", name: "web_search", input: { query: "too many" } },
+      { type: "web_search_tool_result", tool_use_id: "ws_failed", content: { type: "web_search_tool_result_error", error_code: "max_uses_exceeded" } },
+      { type: "server_tool_use", id: "ws_orphan", name: "web_search", input: { query: "no result follows" } },
+    ] },
+  ] }));
+  assert.deepEqual(mapped.input, [
+    { type: "web_search_call", id: "ws_search", status: "completed", action: { type: "search",
+      queries: ["Rust ownership", "Rust borrowing"],
+      sources: [{ type: "url", url: "https://example.test/ownership" }, { type: "url", url: "https://example.test/borrowing" }] } },
+    { role: "assistant", content: "Documented here." },
+    { type: "web_search_call", id: "ws_find", status: "completed", action: { type: "find_in_page",
+      url: "https://example.test/borrowing", pattern: "borrow" } },
+    { type: "web_search_call", id: "ws_open", status: "completed", action: { type: "open_page",
+      url: "https://example.test/borrowing" } },
+    { type: "web_search_call", id: "ws_failed", status: "failed", action: { type: "search", query: "too many" } },
+  ]);
+});
+
+test("a message holding only hosted tool blocks leaves no empty input item", () => {
+  const mapped = toResponsesRequest(request({ messages: [
+    { role: "user", content: [{ type: "tool_reference", tool_name: "mcp__docs__search" }] },
+    { role: "user", content: "hello" },
+  ] }));
+  assert.deepEqual(mapped.input, [{ role: "user", content: [{ type: "input_text", text: "hello" }] }]);
+});
+
 test("images and PDF files remain real multimodal inputs including within tool results", () => {
   const image = { type: "image", source: { type: "base64", media_type: "image/png", data: "AA==" } };
   const pdf = { type: "document", title: "paper.pdf", source: { type: "base64", media_type: "application/pdf", data: "JVBERg==" } };
